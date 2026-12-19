@@ -3,7 +3,7 @@ setlocal EnableExtensions DisableDelayedExpansion
 set "root=%~dp0"
 set "mode=%~1"
 set "destination=%~2"
-echo Nuclear Option 0.6.2 - graphics mod setup
+echo Nuclear Option 0.6.3 - graphics mod setup
 echo Close the game first. Select NuclearOption.exe if prompted.
 echo Setup installs BepInEx 5 x64 from GitHub if needed.
 echo D also gets NVIDIA Streamline 2.14.16 directly from NVIDIA's GitHub.

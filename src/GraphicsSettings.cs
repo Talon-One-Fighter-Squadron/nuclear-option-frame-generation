@@ -186,7 +186,7 @@ public sealed partial class NuclearDLSS
             multi.SetIsOnWithoutNotify(mod.mfg.Value);rates.SetIsOnWithoutNotify(mod.fpsOverlay.Value);
             preset.interactable=ready && mod.CanUpscale;
             model.interactable=ready && !mod.FsrScaling && mod.ActiveQuality!=Quality.Off;
-            instruments.interactable=ready && !mod.vulkan && mod.ActiveQuality!=Quality.Off;
+            instruments.interactable=ready && mod.ActiveQuality!=Quality.Off;
             gen.interactable=ready && mod.max>0;
             multi.interactable=gen.interactable && mod.fg.Value && mod.max>1;
             factor.interactable=multi.interactable && mod.mfg.Value;

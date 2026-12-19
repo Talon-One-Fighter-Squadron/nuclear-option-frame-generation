@@ -16,6 +16,8 @@
 #include "framegeneration/include/vk/ffx_api_framegeneration_vk.h"
 
 #include "FsrUpscaler.h"
+#include "VulkanCockpitCode.h"
+#include "VulkanResolveCode.h"
 namespace {
 IUnityGraphicsVulkan* unity;
 int eventBase;
@@ -50,8 +52,18 @@ struct Inputs {
     int reset;
     float nearZ,farZ,fov,deltaMs,position[3],up[3],right[3],forward[3];
     void *color,*output; uint32_t outWidth,outHeight; float jitterX,jitterY;
+    void *cockpitDepth,*cockpitMotion,*mergedDepth,*backwardMotion,*candidate;
+    float cockpitNear,cockpitFar;
+    int index,hasCockpit,nativePanel;
+    float clipToPrev[16];
 };
+static_assert(sizeof(Inputs)==264,"Vulkan input ABI");
 uint64_t frameId;
+std::atomic<uint64_t> cockpitFrames{};
+int mergedIndex=-1;
+void *mergedTarget{},*motionTarget{};
+bool lastScaleMerged{},lastPrepMerged{},retryScale{};
+unsigned skippedResolves{};
 
 void trace(const char* text) {
     wchar_t game[MAX_PATH];
@@ -63,6 +75,8 @@ void trace(const char* text) {
 void report(const char* text){message.store(text);trace(text);}
 template<class T> T inst(const char* name){return reinterpret_cast<T>(instanceProc(instance,name));}
 template<class T> T dev(VkDevice d,const char* name){return reinterpret_cast<T>(deviceProc(d,name));}
+
+#include "VulkanPass.h"
 
 // The interpolation shader samples an sRGB backbuffer in linear light. A
 // storage-image write does not perform the inverse conversion. Write linear
@@ -360,7 +374,10 @@ void VKAPI_CALL hdr(VkDevice d,uint32_t n,const VkSwapchainKHR* chains,const VkH
 void VKAPI_CALL destroyDevice(VkDevice d,const VkAllocationCallbacks* alloc) {
     if(d==scaleDevice.vkDevice){
         scaleAvailable=false;
-        dev<PFN_vkDeviceWaitIdle>(d,"vkDeviceWaitIdle")(d);scaler.release(api);scaleDevice={};
+        auto wait=reinterpret_cast<PFN_vkDeviceWaitIdle>(scaleDevice.vkDeviceProcAddr(d,"vkDeviceWaitIdle"));
+        wait(d);scaler.release(api);
+        resolvePass.release();cockpitPass.release();mergedIndex=-1;
+        lastScaleMerged=lastPrepMerged=retryScale=false;skippedResolves=0;cockpitFrames=0;scaleDevice={};
     }
     if(d==device){device=nullptr;physical=nullptr;reserves.clear();}
     dev<PFN_vkDestroyDevice>(d,"vkDestroyDevice")(d,alloc);
@@ -403,6 +420,9 @@ bool ensureEffect(){
     if(!id){failed=true;report("AMD Vulkan FSR 3.1 interpolation unavailable");return false;}
     ffxOverrideVersion select{{FFX_API_DESC_TYPE_OVERRIDE_VERSION,&backend.header},id};
     ffxCreateContextDescFrameGenerationVersion abi{{FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_VERSION,&select.header},FFX_FRAMEGENERATION_VERSION};
+    ffxCreateContextDescFrameGenerationHudless noUI{{FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_HUDLESS,
+        &select.header},FFX_API_SURFACE_FORMAT_R8G8B8A8_SRGB};
+    if(colorSpace==VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)abi.header.pNext=&noUI.header;
     FfxApiDimensions2D size{extent.width,extent.height};
     ffxCreateContextDescFrameGeneration create{{FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION,&abi.header},
         FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED,size,size,ffxApiGetSurfaceFormatVK(format)};
@@ -419,10 +439,101 @@ bool accessImage(void* texture,FfxApiResource& resource,bool write=false){
     UnityVulkanImage image{};
     if(!texture || !unity->AccessTexture(texture,nullptr,write?VK_IMAGE_LAYOUT_GENERAL:VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,write?VK_ACCESS_SHADER_WRITE_BIT:VK_ACCESS_SHADER_READ_BIT,kUnityVulkanResourceAccess_PipelineBarrier,&image))return false;
+    if(!image.image || image.samples!=VK_SAMPLE_COUNT_1_BIT || image.type!=VK_IMAGE_TYPE_2D ||
+       image.layers!=1 || image.mipCount!=1 || !(image.usage&(write?VK_IMAGE_USAGE_STORAGE_BIT:VK_IMAGE_USAGE_SAMPLED_BIT)))return false;
     VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    info.samples=image.samples;
     info.imageType=image.type;info.format=image.format;info.extent=image.extent;info.mipLevels=image.mipCount;info.arrayLayers=image.layers;info.usage=image.usage;
     resource=ffxApiGetResourceVK(image.image,ffxApiGetImageResourceDescriptionVK(image.image,info,0),write?FFX_API_RESOURCE_STATE_UNORDERED_ACCESS:FFX_API_RESOURCE_STATE_COMPUTE_READ);
     return true;
+}
+// Use Unity's state tracker for every transition, including after a native dispatch.
+bool imageForPass(void* ptr,UnityVulkanImage& image,VkFormat expected,uint32_t w,uint32_t h,bool write,
+                  VkPipelineStageFlags stages=VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT){
+    const auto layout=write?VK_IMAGE_LAYOUT_GENERAL:VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    const auto usage=write?VK_IMAGE_USAGE_STORAGE_BIT:VK_IMAGE_USAGE_SAMPLED_BIT;
+    const auto access=write?(VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_SHADER_READ_BIT):VK_ACCESS_SHADER_READ_BIT;
+    if(!ptr || !unity->AccessTexture(ptr,nullptr,layout,stages,
+           access,kUnityVulkanResourceAccess_PipelineBarrier,&image))return false;
+    // Unity 6000.3 can leave outImage.layout at zero even after a successful
+    // PipelineBarrier request. Use the requested layout for the descriptor
+    // only in that case. Never bind an undefined or contradictory layout.
+    if(image.layout==VK_IMAGE_LAYOUT_UNDEFINED)image.layout=layout;
+    return image.image && image.type==VK_IMAGE_TYPE_2D && image.format==expected &&
+           image.samples==VK_SAMPLE_COUNT_1_BIT && image.layers==1 && image.mipCount==1 &&
+           image.layout==layout && image.extent.width==w && image.extent.height==h &&
+           image.extent.depth==1 && (image.usage&usage)!=0;
+}
+void logImage(const char* name,const UnityVulkanImage& i){
+    char msg[220];
+    sprintf_s(msg,"Vulkan %s %ux%u format=%d layout=%d usage=0x%x samples=%u mips=%d layers=%d",
+        name,i.extent.width,i.extent.height,int(i.format),int(i.layout),unsigned(i.usage),
+        unsigned(i.samples),i.mipCount,i.layers);
+    trace(msg);
+}
+bool recordingState(UnityVulkanRecordingState& rec){
+    return unity->CommandRecordingState(&rec,kUnityVulkanGraphicsQueueAccess_DontCare) &&
+           rec.commandBuffer && !rec.renderPass;
+}
+bool mergeCockpit(const Inputs& f){
+    if(!f.hasCockpit || !f.width || !f.height)return false;
+    if(mergedIndex==f.index && mergedTarget==f.mergedDepth && motionTarget==f.backwardMotion)return true;
+    if(!(f.farZ>f.nearZ && f.nearZ>0 && f.cockpitFar>f.cockpitNear && f.cockpitNear>0))return false;
+    UnityVulkanImage img[6]{};
+    void* ptr[]={f.depth,f.motion,f.cockpitDepth,f.cockpitMotion,f.mergedDepth,f.backwardMotion};
+    const char* labels[]={"world depth","world velocity","cockpit depth","cockpit velocity","merged depth","merged velocity"};
+    bool ok=true;
+    for(unsigned i=0;i<6;i++){
+        auto fmt=i==5?VK_FORMAT_R16G16B16A16_SFLOAT:((i&1)?VK_FORMAT_R16G16_SFLOAT:VK_FORMAT_R32_SFLOAT);
+        if(!imageForPass(ptr[i],img[i],fmt,f.width,f.height,i>=4))ok=false;
+        for(unsigned j=0;j<i;++j)if(img[i].image==img[j].image)ok=false;
+    }
+    UnityVulkanRecordingState rec{};
+    ok=ok && recordingState(rec) && cockpitPass.ready(false,VulkanCockpitCode,sizeof(VulkanCockpitCode)) &&
+       cockpitPass.run(rec,img,f);
+    static int reports=0;
+    if(!ok){
+        if(reports++<3){
+            trace("Vulkan cockpit fallback to world-only motion");
+            for(unsigned i=0;i<6;i++)logImage(labels[i],img[i]);
+        }
+        return false;
+    }
+    if(!cockpitFrames.load())trace("Vulkan cockpit motion and depth merge recorded");
+    mergedIndex=f.index;mergedTarget=f.mergedDepth;motionTarget=f.backwardMotion;
+    ++cockpitFrames;
+    return true;
+}
+bool motionInputs(const Inputs& f,bool merged,FfxApiResource& depth,FfxApiResource& motion){
+    return accessImage(merged?f.mergedDepth:f.depth,depth) &&
+           accessImage(merged?f.backwardMotion:f.motion,motion) &&
+           depth.description.width==f.width && depth.description.height==f.height &&
+           motion.description.width==f.width && motion.description.height==f.height;
+}
+bool resolveCandidate(const Inputs& f){
+    constexpr auto rgba=VK_FORMAT_R16G16B16A16_SFLOAT;
+    UnityVulkanImage images[3]{};
+    bool ok=imageForPass(f.candidate,images[0],rgba,f.outWidth,f.outHeight,false);
+    ok=imageForPass(f.color,images[1],rgba,f.width,f.height,false) && ok;
+    ok=imageForPass(f.output,images[2],rgba,f.outWidth,f.outHeight,true) && ok;
+    UnityVulkanRecordingState rec{};
+    if(!ok || !recordingState(rec) || !resolvePass.run(rec,images,f)){
+        if(skippedResolves<3){
+            logImage("FSR candidate",images[0]);logImage("scene color",images[1]);logImage("resolved output",images[2]);
+        }
+        return false;
+    }
+    // Finish writes before Unity's copy to native instruments or the URP post target.
+    UnityVulkanImage ready{};
+    return imageForPass(f.output,ready,rgba,f.outWidth,f.outHeight,false,
+                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT|VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+}
+void skipResolve(){
+    retryScale=true;
+    if(++skippedResolves<=3)trace("Vulkan FSR resolve skipped, keeping scene copy and resetting history");
+    if(skippedResolves>=30 || resolvePass.unavailable){
+        scaleAvailable=false;report("Repeated Vulkan resolve failures, restoring game resolution");
+    }
 }
 void UNITY_INTERFACE_API render(int id,void* data){
     std::unique_ptr<Inputs> input(static_cast<Inputs*>(data));
@@ -432,16 +543,31 @@ void UNITY_INTERFACE_API render(int id,void* data){
         if(!scaleAvailable || !input)return;
         auto& f=*input;
         ffxDispatchDescUpscale frame{{FFX_API_DISPATCH_DESC_TYPE_UPSCALE}};
-        if(!accessImage(f.color,frame.color) || !accessImage(f.depth,frame.depth) ||
-           !accessImage(f.motion,frame.motionVectors) || !accessImage(f.output,frame.output,true))return;
+        if(!f.width || !f.height || !f.outWidth || !f.outHeight ||
+           f.width>f.outWidth || f.height>f.outHeight)return;
+        // Panel-on reconstruction sees the world alone. Only generation sees
+        // the subsequent native overlay. Panel-off reconstruction sees both.
+        const bool merged=!f.nativePanel && mergeCockpit(f);
         UnityVulkanRecordingState recording{};
-        if(!unity->CommandRecordingState(&recording,kUnityVulkanGraphicsQueueAccess_DontCare) || !recording.commandBuffer)return;
+        if(!resolvePass.ready(true,VulkanResolveCode,sizeof(VulkanResolveCode)) ||
+           !accessImage(f.color,frame.color) || !motionInputs(f,merged,frame.depth,frame.motionVectors) ||
+           !accessImage(f.candidate,frame.output,true) ||
+           frame.color.description.width!=f.width || frame.color.description.height!=f.height ||
+           frame.output.description.width!=f.outWidth || frame.output.description.height!=f.outHeight ||
+           !recordingState(recording)){
+            skipResolve();return;
+        }
         ffxCreateBackendVKDesc backend{{FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK},scaleDevice};
         frame.commandList=recording.commandBuffer;frame.renderSize={f.width,f.height};frame.upscaleSize={f.outWidth,f.outHeight};
         frame.jitterOffset={f.jitterX,f.jitterY};frame.motionVectorScale={-float(f.width),float(f.height)};
-        frame.frameTimeDelta=f.deltaMs;frame.cameraNear=f.nearZ;frame.cameraFar=f.farZ;frame.cameraFovAngleVertical=f.fov;frame.reset=f.reset;
+        frame.frameTimeDelta=f.deltaMs;frame.cameraNear=f.nearZ;frame.cameraFar=f.farZ;frame.cameraFovAngleVertical=f.fov;
+        frame.reset=f.reset || retryScale || merged!=lastScaleMerged;
         auto wait=[](){auto fn=(PFN_vkDeviceWaitIdle)scaleDevice.vkDeviceProcAddr(scaleDevice.vkDevice,"vkDeviceWaitIdle");fn(scaleDevice.vkDevice);};
-        if(!scaler.dispatch(api,backend.header,frame,wait)){scaleAvailable=false;report("FSR upscaling unavailable; restoring game resolution");}
+        if(!scaler.dispatch(api,backend.header,frame,wait)){
+            scaleAvailable=false;report("FSR upscaling unavailable, restoring game resolution");return;
+        }
+        if(!resolveCandidate(f)){skipResolve();return;}
+        lastScaleMerged=merged;retryScale=false;skippedResolves=0;
         return;
     }
     if(!proxy || failed)return;
@@ -452,19 +578,25 @@ void UNITY_INTERFACE_API render(int id,void* data){
        f.width>extent.width || f.height>extent.height)return;
     ffxDispatchDescFrameGenerationPrepareV2 prep{{FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2}};
     ffxConfigureDescFrameGeneration config{{FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION}};
-    if(!accessImage(f.depth,prep.depth) || !accessImage(f.motion,prep.motionVectors))return;
-    // The default history format is the actual backbuffer format. An optional
-    // HUD-free image can be used without reinterpreting its Vulkan image view.
+    const bool merged=mergeCockpit(f);
+    if(!motionInputs(f,merged,prep.depth,prep.motionVectors))return;
+    // Unity supplies RGBA sRGB even when the swapchain presents BGRA.
     FfxApiResource hud{};
-    if(colorSpace==VK_COLOR_SPACE_SRGB_NONLINEAR_KHR && f.hudless && accessImage(f.hudless,hud) &&
-       hud.description.width==extent.width && hud.description.height==extent.height &&
-       hud.description.format==ffxApiGetSurfaceFormatVK(format))config.HUDLessColor=hud;
+    if(colorSpace==VK_COLOR_SPACE_SRGB_NONLINEAR_KHR){
+        if(!accessImage(f.hudless,hud) || hud.description.width!=extent.width ||
+           hud.description.height!=extent.height || hud.description.format!=FFX_API_SURFACE_FORMAT_R8G8B8A8_SRGB){
+            static int warnings=0;
+            if(warnings++<3)trace("Vulkan skipping generation: HUD-less input missing or incompatible");
+            return;
+        }
+        config.HUDLessColor=hud;
+    }
     bool hudless=config.HUDLessColor.resource!=nullptr;
     UnityVulkanRecordingState recording{};
     if(!unity->CommandRecordingState(&recording,kUnityVulkanGraphicsQueueAccess_DontCare) || !recording.commandBuffer)return;
     prep.commandList=recording.commandBuffer;prep.frameID=++frameId;prep.renderSize={f.width,f.height};
     prep.motionVectorScale={-float(f.width),float(f.height)};
-    prep.jitterOffset={f.jitterX,f.jitterY};prep.reset=!active || f.reset || previousHudless!=hudless; prep.frameTimeDelta=f.deltaMs;prep.cameraNear=f.nearZ;prep.cameraFar=f.farZ;
+    prep.jitterOffset={f.jitterX,f.jitterY};prep.reset=!active || f.reset || previousHudless!=hudless || lastPrepMerged!=merged; prep.frameTimeDelta=f.deltaMs;prep.cameraNear=f.nearZ;prep.cameraFar=f.farZ;
     prep.cameraFovAngleVertical=f.fov;prep.viewSpaceToMetersFactor=1;
     memcpy(prep.cameraPosition,f.position,12);memcpy(prep.cameraUp,f.up,12);memcpy(prep.cameraRight,f.right,12);memcpy(prep.cameraForward,f.forward,12);
     config.swapChain=proxy;config.frameID=prep.frameID;config.frameGenerationEnabled=true;
@@ -474,7 +606,7 @@ void UNITY_INTERFACE_API render(int id,void* data){
     active=true;
     std::lock_guard<std::mutex> dispatch(dispatchLock);
     if(api.Dispatch(&effect,&prep.header)!=FFX_API_RETURN_OK){failed=true;report("Vulkan FSR prepare failed");return;}
-    previousHudless=hudless;prepared=true;
+    lastPrepMerged=merged;previousHudless=hudless;prepared=true;
 }
 void attach(IUnityInterfaces* api){
     unity=api->Get<IUnityGraphicsVulkan>();
@@ -499,7 +631,9 @@ EXPORT void* VulkanSetup(int* first){
     unity->ConfigureEvent(eventBase+2,&cfg);
     *first=eventBase;return reinterpret_cast<void*>(&render);
 }
-EXPORT void* VulkanPack(const Inputs* input){return new(std::nothrow) Inputs(*input);}
+EXPORT int VulkanInputSizeV2(){return int(sizeof(Inputs));}
+EXPORT uint64_t VulkanCockpitFramesV2(){return cockpitFrames.load();}
+EXPORT void* VulkanPackV2(const Inputs* input){return new(std::nothrow) Inputs(*input);}
 EXPORT int VulkanUpscaleAvailable(){return scaleAvailable?1:0;}
 EXPORT int VulkanStatus(uint64_t* total,uint64_t* generated,char* text,int length){
     *total=presents.load();*generated=dispatches.load();strncpy_s(text,length,message.load(),_TRUNCATE);

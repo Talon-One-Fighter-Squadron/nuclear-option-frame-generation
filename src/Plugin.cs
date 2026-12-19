@@ -15,7 +15,7 @@ using UnityEngine.Rendering.RenderGraphModule;
 using UnityEngine.LowLevel;
 using UnityEngine.Experimental.Rendering;
 
-[BepInPlugin("local.nuclearoption.dlss","Nuclear Option DLSS","0.6.2")]
+[BepInPlugin("local.nuclearoption.dlss","Nuclear Option DLSS","0.6.3")]
 [BepInProcess("NuclearOption.exe")]
 [DefaultExecutionOrder(-31000)]
 public sealed partial class NuclearDLSS : BaseUnityPlugin
@@ -63,7 +63,7 @@ public sealed partial class NuclearDLSS : BaseUnityPlugin
     bool HasDlssScaling {get{return (features&AdapterFeatures.DLSSSuperResolution)!=0;}}
     bool HasFsrScaling {get{return (features&AdapterFeatures.FsrScaling)!=0;}}
     bool FsrScaling {get{return HasFsrScaling && (!HasDlssScaling || preferFsrScaling.Value);}}
-    bool NativePanelEnabled {get{return !vulkan && nativePanel.Value;}}
+    bool NativePanelEnabled {get{return nativePanel.Value;}}
     void SelectQuality(int index){
         if(index<0 || index>=modes.Length)return;
         if(FsrScaling)fsrQuality.Value=(FsrPreset)modes[index];else quality.Value=modes[index];
@@ -153,7 +153,8 @@ public sealed partial class NuclearDLSS : BaseUnityPlugin
     int sampleFrame=-1,sampleCamera;
     int cockpitFrame=-1,cockpitStart=-1;
     float cockpitNear,cockpitFar,previousFov;
-    int nativeFrame=-1;
+    int nativeFrame=-1,worldColorFrame=-1;
+    bool warnedCockpitInputs;
     RenderTexture nativeDraw,detailed,worldMotion;
     Vector3 prevPos,prevForward;
     RenderTexture color,depth,motion,output,urpOutput,hudless,final;
@@ -172,7 +173,7 @@ public sealed partial class NuclearDLSS : BaseUnityPlugin
     readonly ScenePass finalPass=new ScenePass(Stage.Display,RenderPassEvent.AfterRenderingPostProcessing);
     readonly NativePanel panelPass=new NativePanel();
     Camera gameplayCamera;
-    bool InWorld {get{return vulkan || (gameplayCamera && gameplayCamera.isActiveAndEnabled && CameraStateManager.i);}}
+    bool InWorld {get{return gameplayCamera && gameplayCamera.isActiveAndEnabled && CameraStateManager.i;}}
     static bool Active {get{return self!=null && !self.disabled && self.state==1 && self.InWorld && (self.ActiveQuality==Quality.Off ? self.Count!=0 : self.sizeReady && self.ActiveQuality==self.sizedMode);}}
     int Count {get{return !disabled && !lowBase && fg.Value && max>0 && InWorld && !(nativeMenu && nativeMenu.isActiveAndEnabled) && Time.timeScale>0 && gameForeground && Application.isFocused ? (mfg.Value && max>1 ? (dynamic.Value && dyn!=0 ? -1 : Mathf.Clamp(multiplier.Value-1,1,max)):1):0;}}
     static bool Scene(Camera c) {return c && c.cameraType==CameraType.Game && !c.targetTexture && !c.orthographic && !c.stereoEnabled && c.rect==new Rect(0,0,1,1);}
@@ -231,10 +232,10 @@ public sealed partial class NuclearDLSS : BaseUnityPlugin
                  "RenderPostProcessingRenderGraph","DisplayPostTarget");
             var shaderVariables=AccessTools.Method(typeof(ScriptableRenderer),"SetPerCameraShaderVariables",new[]{typeof(RasterCommandBuffer),typeof(UniversalCameraData),typeof(Vector2Int),typeof(bool)});
             patches.Patch(shaderVariables,postfix:HM("WorldMipBias"));
+            RenderPipelineManager.beginContextRendering+=RenderStart;
+            RenderPipelineManager.beginCameraRendering+=SeparateCanopy;
+            RenderPipelineManager.endCameraRendering+=RestoreCanopy;
             if(!vulkan){
-                RenderPipelineManager.beginContextRendering+=RenderStart;
-                RenderPipelineManager.beginCameraRendering+=SeparateCanopy;
-                RenderPipelineManager.endCameraRendering+=RestoreCanopy;
                 earlyReflex=SetReflexLoop(true);
                 Issue(0,IntPtr.Zero);
             }
@@ -256,7 +257,15 @@ public sealed partial class NuclearDLSS : BaseUnityPlugin
         patches.Patch(target,HM(pre),HM(post),null,HM(cleanup),null);
     }
     static HarmonyMethod HM(string n) {return n==null?null:new HarmonyMethod(typeof(NuclearDLSS),n);}
-    static void SizeBegin(Camera camera,out bool __state) {__state=sizing; sizing=Active && Scene(camera) && self.ActiveQuality!=Quality.Off;}
+    static bool TargetCamera(Camera camera) {
+        if(!Scene(camera))return false;
+        if(!self.vulkan || camera==self.gameplayCamera)return true;
+        // A later reflection, map or preview camera must not reuse the gameplay resolve.
+        var main=self.gameplayCamera;
+        return main && main.TryGetComponent<UniversalAdditionalCameraData>(out var data) &&
+               data.cameraStack!=null && data.cameraStack.Contains(camera);
+    }
+    static void SizeBegin(Camera camera,out bool __state) {__state=sizing; sizing=Active && TargetCamera(camera) && self.ActiveQuality!=Quality.Off;}
     static void SizeEnd(bool __state) {sizing=__state;}
     static void SizeDescriptor(UniversalCameraData __result) {
         var cameraData=__result;
@@ -268,7 +277,7 @@ public sealed partial class NuclearDLSS : BaseUnityPlugin
         cameraData.antialiasing=AntialiasingMode.None;
     }
     static void WorldMipBias(RasterCommandBuffer cmd,UniversalCameraData cameraData) {
-        if(!Active || self.ActiveQuality==Quality.Off || cameraData.renderType!=CameraRenderType.Base || !Scene(cameraData.camera)) return;
+        if(!Active || self.ActiveQuality==Quality.Off || cameraData.renderType!=CameraRenderType.Base || !TargetCamera(cameraData.camera)) return;
         float ratio=cameraData.cameraTargetDescriptor.width/(float)Mathf.Max(1,cameraData.camera.pixelWidth);
         float bias=Mathf.Log(Mathf.Max(0.25f,ratio),2)-1f;
         cmd.SetGlobalVector("_GlobalMipBias",new Vector4(bias,Mathf.Pow(2,bias),0,0));
@@ -290,7 +299,7 @@ public sealed partial class NuclearDLSS : BaseUnityPlugin
         return frameJitter;
     }
     static void Jitter(UniversalCameraData cameraData,ref Matrix4x4 __result) {
-        if(!Active || self.ActiveQuality==Quality.Off || !Scene(cameraData.camera)) return;
+        if(!Active || self.ActiveQuality==Quality.Off || !TargetCamera(cameraData.camera)) return;
         cameraData.antialiasing=AntialiasingMode.None;
         if(cameraData.renderType!=CameraRenderType.Base) {__result=Matrix4x4.identity;return;}
         var d=cameraData.cameraTargetDescriptor; var j=self.WorldSample(cameraData.camera);
@@ -298,12 +307,12 @@ public sealed partial class NuclearDLSS : BaseUnityPlugin
     }
     static void Enqueue(ScriptableRenderer __instance,ref RenderingData renderingData) {
         var data=renderingData.cameraData;
-        if(!Active || !Scene(data.camera) || !(__instance is UniversalRenderer)) return;
+        if(!Active || !TargetCamera(data.camera) || !(__instance is UniversalRenderer)) return;
         var p=self;
         if(data.renderType==CameraRenderType.Base) {
             p.recorded=-1;
             __instance.EnqueuePass(p.pass);
-        } else if(!p.vulkan && data.camera.name=="cockpitRenderer" && p.baseFrame==Time.frameCount) {
+        } else if(data.camera.name=="cockpitRenderer" && p.baseFrame==Time.frameCount) {
             p.cockpitView=data.camera;
             // Asking for depth before opaque rendering makes URP run its depth
             // prepass. The later MSAA resolve can disagree with single-sample
@@ -327,7 +336,7 @@ public sealed partial class NuclearDLSS : BaseUnityPlugin
         if(!Active || self.ActiveQuality==Quality.Off) return;
         var camera=frameData.Get<UniversalCameraData>();
         var resources=frameData.Get<UniversalResourceData>();
-        if(!camera.resolveFinalTarget || !Scene(camera.camera) || resources.isActiveTargetBackBuffer ||
+        if(!camera.resolveFinalTarget || !TargetCamera(camera.camera) || resources.isActiveTargetBackBuffer ||
            !activeCameraColorTexture.IsValid() || !postProcessingTarget.IsValid()) return;
         var src=activeCameraColorTexture.GetDescriptor(renderGraph);
         if(src.width!=self.displayW || src.height!=self.displayH) return;
@@ -365,6 +374,14 @@ public sealed partial class NuclearDLSS : BaseUnityPlugin
             if(p.disabled || !src.IsValid() || resources.isActiveTargetBackBuffer)return;
             bool vectors=stage==Stage.World || stage==Stage.AfterCockpit;
             if(vectors && (!resources.cameraDepthTexture.IsValid() || !resources.motionVectorColor.IsValid())) {
+                if(p.vulkan && stage==Stage.AfterCockpit){
+                    p.cockpitFrame=-1;
+                    if(!p.warnedCockpitInputs){
+                        p.warnedCockpitInputs=true;
+                        p.Logger.LogWarning("Cockpit depth or motion missing, using the live scene and world vectors");
+                    }
+                    return;
+                }
                 p.Unavailable("Missing URP depth or motion texture on "+camera.camera.name);
                 return;
             }
@@ -380,7 +397,9 @@ public sealed partial class NuclearDLSS : BaseUnityPlugin
                 data.stage=stage;
                 data.camera=camera;
                 data.color=src;
-                builder.UseTexture(src,AccessFlags.Read);
+                bool restoreWorld=p.vulkan && stage==Stage.BeforeCockpit &&
+                    !p.NativePanelEnabled && p.ActiveQuality!=Quality.Off;
+                builder.UseTexture(src,restoreWorld?AccessFlags.ReadWrite:AccessFlags.Read);
                 if(vectors) {
                     data.depth=resources.cameraDepthTexture;
                     data.velocity=resources.motionVectorColor;
@@ -405,6 +424,15 @@ public sealed partial class NuclearDLSS : BaseUnityPlugin
             int frame=Time.frameCount;
             if(data.stage==Stage.World) {
                 p.baseFrame=frame;
+                if(p.vulkan){
+                    p.cockpitStart=p.cockpitFrame=p.nativeFrame=p.worldColorFrame=p.hudCaptureFrame=-1;
+                    // A Vulkan overlay may start with a different or discarded color attachment.
+                    // Save the live base camera color while its graph still owns it.
+                    if(p.ActiveQuality!=Quality.Off){
+                        cmd.Blit(src.nameID,p.color,FlipY,TopLeft);
+                        p.worldColorFrame=frame;
+                    }
+                }
                 p.baseCamera=camera.camera;
                 p.projection=GL.GetGPUProjectionMatrix(unjitteredProjection(camera),false);
                 p.viewRotation=camera.GetViewMatrix();
@@ -412,7 +440,11 @@ public sealed partial class NuclearDLSS : BaseUnityPlugin
                 cmd.Blit((RenderTargetIdentifier)data.depth,p.depth,FlipY,TopLeft);
                 cmd.Blit((RenderTargetIdentifier)data.velocity,p.motion,FlipY,TopLeft);
             } else if(data.stage==Stage.BeforeCockpit) {
-                if(p.NativePanelEnabled && p.ActiveQuality!=Quality.Off)cmd.Blit(src.nameID,p.color,FlipY,TopLeft);
+                // Without a native redraw, URP's scaled cockpit attachment must
+                // start with the base scene before the glass and instruments blend.
+                if(p.vulkan && !p.NativePanelEnabled && p.worldColorFrame==frame)
+                    cmd.Blit(p.color,src.nameID,FlipY,TopLeft);
+                if(!p.vulkan && p.NativePanelEnabled && p.ActiveQuality!=Quality.Off)cmd.Blit(src.nameID,p.color,FlipY,TopLeft);
                 p.cockpitStart=frame;
             } else if(data.stage==Stage.AfterCockpit && p.cockpitStart==frame) {
                 cmd.Blit((RenderTargetIdentifier)data.depth,p.cockpitDepth,FlipY,TopLeft);
@@ -422,6 +454,11 @@ public sealed partial class NuclearDLSS : BaseUnityPlugin
                 p.cockpitFrame=frame;
             } else if(data.stage==Stage.Scale) {
                 if(!p.disabled && p.nativeFrame==frame && p.resolved==frame)cmd.Blit(p.nativeDraw,p.urpOutput);
+                else if(p.vulkan && (p.disabled || p.baseFrame!=frame || p.resolved==frame || src==null || !src.rt)){
+                    // Stage.Scale has already redirected URP. Never leave that destination unwritten.
+                    cmd.Blit((RenderTargetIdentifier)data.color,p.urpOutput);
+                    p.needsReset=true;
+                }
                 else if(!p.disabled && p.baseFrame==frame)BuildScene(cmd,src,true);
                 else cmd.Blit(src.nameID,p.urpOutput);
             } else if(data.stage==Stage.Display && !p.disabled && p.baseFrame==frame) {
@@ -463,12 +500,14 @@ public sealed partial class NuclearDLSS : BaseUnityPlugin
             var p=self;
             if(p.disabled || p.cockpitFrame!=Time.frameCount || !p.nativeDraw || p.baseFrame!=Time.frameCount)return;
             var cmd=CommandBufferHelpers.GetNativeCommandBuffer(context.cmd);
+            if(p.vulkan && (p.worldColorFrame!=Time.frameCount || p.resolved==Time.frameCount))return;
             p.nativeFrame=Time.frameCount;
             BuildScene(cmd,null,true);
             // The world is now reconstructed. Let the original opaque, glass
             // and instrument shaders blend over it in the same linear space.
             cmd.Blit(p.Sharpening?p.detailed:p.output,p.nativeDraw,FlipY,TopLeft);
-            cmd.SetRenderTarget(p.nativeDraw);
+            if(p.vulkan)cmd.SetRenderTarget(p.nativeDraw,RenderBufferLoadAction.Load,RenderBufferStoreAction.Store);
+            else cmd.SetRenderTarget(p.nativeDraw);
             cmd.SetViewport(new Rect(0,0,p.output.width,p.output.height));
             cmd.SetGlobalVector(scaled,ScreenParams(p.output.width,p.output.height));
             cmd.ClearRenderTarget(true,false,Color.clear);
@@ -500,25 +539,33 @@ public sealed partial class NuclearDLSS : BaseUnityPlugin
         else final=Tex(ow,oh,GraphicsFormat.R8G8B8A8_SRGB,"display SDR");
         colorPtr=color.GetNativeTexturePtr(); depthPtr=depth.GetNativeTexturePtr(); motionPtr=motion.GetNativeTexturePtr();
         outputPtr=output.GetNativeTexturePtr(); hudPtr=hudless.GetNativeTexturePtr(); finalPtr=final?final.GetNativeTexturePtr():IntPtr.Zero;
-        if(vulkan){alternateHudPtr=alternateHud.GetNativeTexturePtr();previousFrame=-2;return;}
+        if(vulkan){
+            alternateHudPtr=alternateHud.GetNativeTexturePtr();
+        }
         var rg=GraphicsFormat.R16G16_SFloat; var r=GraphicsFormat.R32_SFloat;
         cockpitDepth=Tex(w,h,r,"cockpit depth"); cockpitMotion=Tex(w,h,rg,"cockpit velocity");
-        mergedDepth=Tex(w,h,r,"composed depth",true); backwardMotion=Tex(w,h,rg,"composed velocity",true);
-        ui=Tex(ow,oh,GraphicsFormat.R8G8B8A8_UNorm,"premultiplied HUD",true);
+        mergedDepth=Tex(w,h,r,"composed depth",true);
+        // RGBA16F avoids an optional storage-image feature on Vulkan. FSR reads XY.
+        backwardMotion=Tex(w,h,vulkan?GraphicsFormat.R16G16B16A16_SFloat:rg,"composed velocity",true);
+        if(!vulkan)ui=Tex(ow,oh,GraphicsFormat.R8G8B8A8_UNorm,"premultiplied HUD",true);
         geometry=new Frame{
             cockpitDepth=cockpitDepth.GetNativeTexturePtr(),cockpitMotion=cockpitMotion.GetNativeTexturePtr(),
             mergedDepth=mergedDepth.GetNativeTexturePtr(),backwardMotion=backwardMotion.GetNativeTexturePtr(),
-            ui=ui.GetNativeTexturePtr()};
+            ui=ui?ui.GetNativeTexturePtr():IntPtr.Zero};
         OptionalTargets(w,h,ow,oh);
         previousFrame=-2;
     }
     void OptionalTargets(int w,int h,int ow,int oh) {
-        if(vulkan)return;
         if(VisualBuffer && !diagnostic) {
             diagnostic=Tex(w,h,GraphicsFormat.R8G8B8A8_UNorm,"diagnostic",true);
             geometry.diagnostic=diagnostic.GetNativeTexturePtr();
         }
         if(ActiveQuality==Quality.Off)return;
+        if(vulkan && !vkCandidate){
+            // The native SR dispatch has its own destination. It must not destroy the scene fallback.
+            vkCandidate=Tex(ow,oh,GraphicsFormat.R16G16B16A16_SFloat,"FSR candidate",true);
+            vkCandidatePtr=vkCandidate.GetNativeTexturePtr();
+        }
         if(Sharpening && !detailed) {
             detailed=Tex(ow,oh,GraphicsFormat.R16G16B16A16_SFloat,"native composite",true);
             geometry.detailed=detailed.GetNativeTexturePtr();
@@ -527,17 +574,19 @@ public sealed partial class NuclearDLSS : BaseUnityPlugin
     }
     void CreatePanelTargets(int w,int h,int ow,int oh) {
         var rgba=GraphicsFormat.R16G16B16A16_SFloat;
-        var cockpitDesc=new RenderTextureDescriptor(ow,oh,rgba,24){msaaSamples=2};
+        var cockpitDesc=new RenderTextureDescriptor(ow,oh,rgba,24){msaaSamples=vulkan?1:2};
         cockpitDesc.msaaSamples=SystemInfo.GetRenderTextureSupportedMSAASampleCount(cockpitDesc);
         nativeDraw=new RenderTexture(cockpitDesc){name="Nuclear DLSS native instrument geometry"};
         if(!nativeDraw.Create()) throw new InvalidOperationException("Allocating native cockpit color and depth");
+        if(vulkan)return; // Native panel SR uses the original world motion.
         worldMotion=Tex(w,h,GraphicsFormat.R16G16_SFloat,"world backward motion",true);
         geometry.worldMotion=worldMotion.GetNativeTexturePtr();
     }
     void Release() {
         if(outputHandle!=null){outputHandle.Release();outputHandle=null;}
-        foreach(var t in new[]{alternateHud,color,depth,motion,output,urpOutput,hudless,final,diagnostic,cockpitDepth,cockpitMotion,mergedDepth,backwardMotion,ui,nativeDraw,detailed,worldMotion}) if(t) Destroy(t);
-        alternateHud=color=depth=motion=output=urpOutput=hudless=final=null;
+        foreach(var t in new[]{vkCandidate,alternateHud,color,depth,motion,output,urpOutput,hudless,final,diagnostic,cockpitDepth,cockpitMotion,mergedDepth,backwardMotion,ui,nativeDraw,detailed,worldMotion}) if(t) Destroy(t);
+        vkCandidatePtr=IntPtr.Zero;
+        vkCandidate=alternateHud=color=depth=motion=output=urpOutput=hudless=final=null;
         nativeDraw=detailed=worldMotion=null;
         diagnostic=cockpitDepth=cockpitMotion=mergedDepth=backwardMotion=ui=null;
         geometry=default(Frame);
@@ -588,9 +637,12 @@ public sealed partial class NuclearDLSS : BaseUnityPlugin
             frameTimeMs=Time.unscaledDeltaTime*1000f};
         // Normalize the URP intermediates to the DXGI scanout orientation before NGX sees them.
         if(!native && (q!=Quality.Off || p.vulkan))cmd.Blit(source.nameID,p.color,FlipY,TopLeft);
-        if(q!=Quality.Off) cmd.Blit(p.color,p.output); // Fallback on an NGX error.
+        if(q!=Quality.Off) cmd.Blit(p.color,p.output); // Keep a valid scene even if reconstruction fails.
         if(p.vulkan){
-            if(q!=Quality.Off)cmd.IssuePluginEventAndData(p.callback,p.first+2,p.PackVulkan(ref p.frame));
+            if(q!=Quality.Off){
+                var packed=p.PackVulkan(ref p.frame);
+                if(packed!=IntPtr.Zero)cmd.IssuePluginEventAndData(p.callback,p.first+2,packed);
+            }
             var old=p.hudless;p.hudless=p.alternateHud;p.alternateHud=old;
             var ptr=p.hudPtr;p.hudPtr=p.alternateHudPtr;p.alternateHudPtr=ptr;
         }
@@ -623,10 +675,7 @@ public sealed partial class NuclearDLSS : BaseUnityPlugin
             } else if(!vulkan) Issue(4,(IntPtr)Time.frameCount);
         }
     }
-    void Update() {
-
-        if(vulkan){VulkanUpdate();return;}
-        if(callback==IntPtr.Zero || disabled)return;
+    void UpdateRateGuard() {
         if(fg.Value && gameForeground && Time.timeScale>0 && max>0) {
             float dt=Mathf.Min(Time.unscaledDeltaTime,.1f);
             slowTime=dt>.05f?slowTime+dt:Mathf.Max(0,slowTime-dt);
@@ -634,6 +683,11 @@ public sealed partial class NuclearDLSS : BaseUnityPlugin
             if(!lowBase && slowTime>.8f){lowBase=true;Logger.LogInfo("Frame generation paused due to sustained low render rate");}
             if(lowBase && recoveryTime>1){lowBase=false;slowTime=0;}
         } else {slowTime=recoveryTime=0;lowBase=false;}
+    }
+    void Update() {
+        if(callback==IntPtr.Zero || disabled)return;
+        if(vulkan){VulkanUpdate();UpdateRateGuard();return;}
+        UpdateRateGuard();
         int before=state; Status(out state,out max,out dyn,out presented,out evals,statusText,statusText.Capacity);status=statusText.ToString();
         features=(AdapterFeatures)GetAdapterFeatures();
         usingFsr=UsingFsr()!=0;hasReflex=HasReflex()!=0;
@@ -782,7 +836,7 @@ public sealed partial class NuclearDLSS : BaseUnityPlugin
             foreach(var c in cams)if(Scene(c) && c.name=="Main Camera"){gameplayCamera=c;break;}
         }
         int frame=Time.frameCount;
-        if(state!=1 || lastSubmitFrame==frame || Count==0 || reflexFrame!=frame) return;
+        if(vulkan || state!=1 || lastSubmitFrame==frame || Count==0 || reflexFrame!=frame) return;
         lastSubmitFrame=frame;
         Marker(frame,1); Marker(frame,2);
     }
@@ -793,13 +847,15 @@ public sealed partial class NuclearDLSS : BaseUnityPlugin
         double elapsed=now-rateStart;
         if(!reset && elapsed<1) return;
         ulong total=vulkan?vkTotal:TotalPresents();
-        ulong generated=vulkan || usingFsr?0:TotalGenerated();
+        ulong generated=vulkan?vkGenerated:usingFsr?0:TotalGenerated();
         if(reset || elapsed>3) fpsText="";
         else {
             double rendered=(Time.frameCount-rateFrame)/elapsed;
             fpsText="Game  "+rendered.ToString("F0")+" FPS";
+            if(mode!=0 && vulkan && generated>=rateGenerated)
+                fpsText+="    FSR  "+((generated-rateGenerated)/elapsed).ToString("F0")+" dispatches/s";
             if(mode!=0 && !vulkan && !usingFsr)fpsText+="    Generated  "+((generated-rateGenerated)/elapsed).ToString("F0")+" FPS";
-            if(mode!=0) fpsText+=(vulkan?"    Vulkan  ":usingFsr?"    DXGI  ":"    Streamline  ")+((total-ratePresents)/elapsed).ToString("F0")+" presents/s";
+            if(mode!=0 && (!vulkan || total>=ratePresents)) fpsText+=(vulkan?"    Vulkan  ":usingFsr?"    DXGI  ":"    Streamline  ")+((total-ratePresents)/elapsed).ToString("F0")+" presents/s";
         }
         rateStart=now;rateFrame=Time.frameCount;ratePresents=total;rateGenerated=generated;rateMode=mode;rateQuality=ActiveQuality;
     }

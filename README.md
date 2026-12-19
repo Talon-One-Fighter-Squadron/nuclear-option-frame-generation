@@ -1,27 +1,46 @@
 # Frame Generation for Nuclear Option
 
-[Download the Windows x64 mod](https://github.com/Talon-One-Fighter-Squadron/nuclear-option-frame-generation/releases/latest) · [Changelog](https://github.com/Talon-One-Fighter-Squadron/nuclear-option-frame-generation/releases)
+[**Download v0.6.3 for Windows x64**](https://github.com/Talon-One-Fighter-Squadron/nuclear-option-frame-generation/releases/download/v0.6.3/NuclearOption-FrameGeneration-0.6.3-win-x64.zip) · [Release notes](https://github.com/Talon-One-Fighter-Squadron/nuclear-option-frame-generation/releases/tag/v0.6.3) · [Previous version](https://github.com/Talon-One-Fighter-Squadron/nuclear-option-frame-generation/releases/tag/v0.6.2)
 
-Adds DLSS, Reflex, Multi Frame Generation and FSR 3.1 to **Settings → Graphics**. You can use frame generation at native resolution. If the CPU is limiting your frame rate, start with **Super Resolution off** and **Frame Generation on**. The additional frames smooth out motion. The simulation and controls still run at the base frame rate.
+Adds DLSS 4.5, NVIDIA Reflex, Multi Frame Generation and FSR 3.1 to **Settings → Graphics**. If Nuclear Option is CPU-limited, start with **Super Resolution off** and **Frame Generation on**. You keep native resolution and the GPU fills in frames between simulation updates. Controls and physics still run at the base frame rate.
+
+**New in v0.6.3** — Vulkan FSR 2× now uses cockpit and world motion together. This fixes the dark sky and missing terrain seen in Quality mode with Native Instruments off. With Native Instruments on, FSR upscales the world first and the game draws the cockpit at display resolution.
 
 ## Install or update
 
-1. Close Nuclear Option. On the release page, download **NuclearOption-FrameGeneration-0.6.2-win-x64.zip** under **Assets**. Use **Extract All** in a new folder.
-2. Open the extracted folder and double-click **Setup.cmd**. Press **D** for DLSS plus FSR or **F** for FSR only.
-3. Select **NuclearOption.exe** when prompted. To find it, right-click the game in Steam and choose **Manage → Browse local files**. Wait for **Installation verified**.
-4. In Steam, right-click **Nuclear Option → Properties → General**. Under **Launch Options**, use **Selected Launch Option** to choose the renderer below. Remove conflicting graphics flags in the text box. You don’t need to type a flag.
-5. Start the game. Open **Settings → Graphics** and scroll to the mod controls. Turn on **Frame Generation** separately. Restart after changing the frame generation provider. F8 stays available for the game’s command mode.
+1. Close Nuclear Option. Back up your current mod if you're upgrading. Download [NuclearOption-FrameGeneration-0.6.3-win-x64.zip](https://github.com/Talon-One-Fighter-Squadron/nuclear-option-frame-generation/releases/download/v0.6.3/NuclearOption-FrameGeneration-0.6.3-win-x64.zip) and choose **Extract All** into a new folder. The GitHub source archives contain code only.
+2. Double-click **Setup.cmd** in the extracted folder. Press **D** for DLSS plus FSR or **F** for FSR only.
+3. Select **NuclearOption.exe** if prompted. In Steam, right-click Nuclear Option and choose **Manage → Browse local files** to find it. Wait for **Installation verified**.
+4. In Steam, right-click **Nuclear Option → Properties → General**. Under **Launch Options**, choose **Selected Launch Option** using the table below. Remove any conflicting renderer flags from the text box. No typed flag is needed.
+5. Start the game. For a **first Vulkan install**, reach the main menu, exit and launch Vulkan again. Unity reads the graphics plug-in setting on startup.
+6. Open **Settings → Graphics** and scroll down. Turn on **Frame Generation** separately from Super Resolution. Restart the game after changing providers. F8 stays available for command mode.
 
-| What you want | Steam selection | Hardware |
+| Feature | Steam launch option | GPU |
 | --- | --- | --- |
-| DLSS Super Resolution, DLAA or Reflex | Play Nuclear Option (DirectX 12) | Supported GeForce RTX cards |
-| DLSS Frame Generation 2× | Play Nuclear Option (DirectX 12) | Supported RTX 40 and 50 cards |
-| DLSS Multi Frame Generation | Play Nuclear Option (DirectX 12) | Supported RTX 50 cards. The driver determines available multipliers up to 6× |
-| FSR 3.1 or FSR 2× | Play Nuclear Option (Vulkan) | Compatible GPUs including Radeon and RTX 20/30 |
+| FSR 3.1 upscaling and FSR 2× frame generation | Play Nuclear Option (Vulkan) | Compatible Radeon and GeForce GPUs, including RTX 20 and 30 series |
+| DLSS Super Resolution, DLAA and Reflex | Play Nuclear Option (DirectX 12) | Supported GeForce RTX GPUs |
+| DLSS Frame Generation 2× | Play Nuclear Option (DirectX 12) | RTX 40 and 50 series |
+| DLSS Multi Frame Generation | Play Nuclear Option (DirectX 12) | RTX 50 series, up to 6× depending on driver support |
 
-**First Vulkan launch** — reach the main menu, exit and launch Vulkan again. Unity reads the startup plug-in setting before the game opens. FSR is also available on compatible DX12 configurations. The Steam default DirectX 11 mode cannot run this mod.
+DirectX 11 is unsupported. FSR also works on compatible DX12 setups. For the Vulkan cockpit fixes choose **Vulkan**.
 
-Setup installs the mod’s plug-in, preloader and both native graphics bridges. It keeps the mod config and an existing BepInEx 5 installation. If a shared loader looks incomplete or incompatible, setup stops. Back up your current mod before upgrading. Choosing F leaves previously installed NVIDIA files in place.
+**Upgrading from v0.6.2** — run the full installer so the managed plug-in and Vulkan bridge update together. Setup keeps your mod settings and existing BepInEx 5 installation. It stops if the shared loader is incomplete or incompatible. Choosing **F** leaves previous NVIDIA files in place.
+
+## In the cockpit
+
+- **Native Instruments** keeps cockpit displays at full resolution during upscaling. Switch it off to upscale the cockpit and scenery together. Both modes use combined depth and motion for Vulkan frame generation.
+- **Show FPS While Flying** shows the game frame rate. On Vulkan it also shows FSR interpolation calls and presentations per second. Your display's refresh rate limits how many presentations you see.
+- **NVIDIA Presets** offers Maximum Fidelity (DLAA and 2×), Balanced Fidelity (Quality and 2×), and Maximum Performance (Balanced and up to 4×). You can change the multiplier separately.
+- **DLSS Model** requests K for DLAA, Quality and Balanced, M for Performance and L for Ultra Performance by default. DLSS 4.5 requests M except for Ultra Performance, which uses L. The driver can override the request.
+- **NVIDIA Reflex** offers On and On + Boost. **Limit FPS to Monitor Refresh** uses Reflex pacing on supported configurations.
+
+### What was checked
+
+Two single-player Ifrit flights started at 450 knots in Nuclear Option 0.35.2 on a Radeon RX 7900 XT at 2560 × 1440 using Vulkan. Each flight covered native resolution, Quality with Native Instruments on, Quality with it off, and a return to native resolution. Sky and terrain were visible in both Quality modes.
+
+Across 1,731 sampled frames, the renderer recorded 1,731 cockpit motion merges. The game averaged 71.9 rendered frames/s and Vulkan reported 143.7 presentations/s. Median base frame time was 13.91 ms and the 95th percentile was 14.90 ms. These counters measure renderer activity. They can't establish monitor scanout timing or rule out ghosting.
+
+The Windows release was rebuilt from the source used for these flights. The DX12 bridge and its shaders are unchanged from v0.6.2. The earlier release was checked on an RTX 5080. A faint line can appear above the Mercator's dash in hard turns at 6×. Try 2× if it's distracting.
 
 ## What setup downloads
 
@@ -59,26 +78,17 @@ reflex.license.txt
 
 ## Troubleshooting
 
+**Vulkan image or motion problems** — enable **Show FPS While Flying**, return to the cockpit and fly for a few seconds with frame generation on. Look for `Vulkan FSR window` in `BepInEx/LogOutput.log`. Each interval lists base frame times, cockpit merges, generated frames and presentations. Check `BepInEx/NuclearVulkan.log` for fallback messages. When reporting an issue, include your GPU, driver, launch option, aircraft, and whether Native Instruments was on. Redact usernames and paths.
+
 **GfxPluginNuclearFSR or “unknown assembly”** — check `NuclearOption_Data/Plugins/x86_64/GfxPluginNuclearFSR.dll`. This is the mod’s Unity Vulkan bridge. The AMD DLLs in Runtime serve a different purpose. Extract a fresh copy of the whole release and run setup. If Windows blocked a file, check Protection History for the exact filename and compare the ZIP hash. Avoid third-party DLL sites and don’t disable antivirus. A verified file can still be blocked by local application control.
 
 **DLSS missing** — run setup again with **D** and choose DirectX 12 in Steam. Check for `NuclearOption_Data/Plugins/x86_64/NuclearDLSSBridge.dll` and `BepInEx/plugins/NuclearOptionDLSS/Runtime/sl.interposer.dll`. If the existing configuration selects FSR, switch the provider in Graphics and restart. Installing the files cannot enable unsupported hardware.
 
 **No controls or stuck at the logo** — check the game version, renderer and `BepInEx/LogOutput.log`. Also see `BepInEx/DLSS-Presentation.log` and `BepInEx/sl.log`. If startup hangs, close the game and retry. If it persists, follow the removal steps below. When reporting an issue, include the GPU, renderer, version and relevant error lines. Remove private paths and account names first.
 
-## Graphics settings
+## Rollback or removal
 
-For the highest image quality, try **Maximum Fidelity** for DLAA with 2× generation. **Balanced Fidelity** uses DLSS Quality with 2×. **Maximum Performance** uses Balanced and requests up to 4×. The presets use Reflex and leave sharpening off. You can change the multiplier separately.
-
-- **Native Instruments** draws cockpit geometry over the reconstructed world on DX12. An early depth pass helps keep the panel and canopy aligned with their motion vectors when MSAA is active.
-- **DLSS Model** normally requests K for DLAA, Quality and Balanced, M for Performance and L for Ultra Performance. Selecting DLSS 4.5 requests M except for Ultra Performance, which uses L. The driver can override the request.
-- **Reflex** offers On and On + Boost. **Limit FPS to Monitor Refresh** requests pacing through Reflex. **Show FPS While Flying** reports game frames and NVIDIA presents. The display’s refresh rate still limits what you see.
-- **Render Diagnostics** shows motion, depth, HUD-less color, the UI mask or status on DX12. Generation pauses in the background, on pause, during settings changes and at sustained low frame rates.
-
-## Compatibility and removal
-
-The latest cockpit changes target the Unity 6000.3.28f1 update. On DX12, both DLSS and FSR frame generation use combined cockpit and world motion vectors. Vulkan FSR uses the world camera’s motion vectors. This build also fixes a Vulkan crash when Unity changes resolution after startup.
-
-Flight checks used an RTX 5080 with DX12 and Vulkan. Radeon hardware and older RTX cards still need independent testing. A faint line can appear above the Mercator’s dash during hard turns at 6×. Try 2× if it’s distracting.
+To roll back, close the game and run the [v0.6.2 installer](https://github.com/Talon-One-Fighter-Squadron/nuclear-option-frame-generation/releases/tag/v0.6.2) using the same D or F option. Always replace both mod folders together.
 
 To uninstall, close the game. If present, remove only the line `xrsdk-pre-init-library=GfxPluginNuclearFSR` from `NuclearOption_Data/boot.config`. Remove these mod paths and leave other plug-ins and BepInEx alone.
 
@@ -93,7 +103,7 @@ Keep `BepInEx/config/local.nuclearoption.dlss.cfg` to preserve your settings. If
 
 ## Build
 
-Use Visual Studio x64 C++ build tools, Windows SDK fxc, .NET SDK, game assemblies and BepInEx 5. The [dependency notes](notices/README.md) list the upstream projects and versions. Supply the game directory, Streamline SDK, Unity native API headers, MinHook x64 package, FidelityFX SDK and Vulkan include directory.
+Use Visual Studio x64 C++ build tools, the Windows SDK with fxc, .NET SDK, Nuclear Option's managed assemblies, and BepInEx 5. For the Vulkan shaders, install Vulkan SDK glslc on PATH or add `-Glslang <path-to-glslang.exe>` to the build command. The release used [Khronos glslang 16.7.0](https://github.com/KhronosGroup/glslang/releases/tag/16.7.0). See the [dependency notes](https://github.com/Talon-One-Fighter-Squadron/nuclear-option-frame-generation/blob/v0.6.3/notices/README.md).
 
 ```powershell
 .\Build.ps1 -Game $game -Sdk $streamline -UnityHeaders $unityHeaders -MinHook $minHook -FsrSdk $fsrSdk -VulkanHeaders $vulkanHeaders

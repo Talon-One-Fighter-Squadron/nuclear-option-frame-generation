@@ -1,0 +1,31 @@
+#version 450
+// Preserve the prefilled scene if a whole workgroup is black over lit input.
+// Zero alpha, dark instruments and individual black pixels are valid.
+layout(local_size_x=8,local_size_y=8) in;
+layout(binding=0) uniform sampler2D candidate;
+layout(binding=1) uniform sampler2D scene;
+layout(binding=2,rgba16f) writeonly uniform image2D result;
+layout(binding=3,std430) buffer Diagnostics { uint repaired; } diagnostics;
+shared uint hasColor,repair;
+void main(){
+    if(gl_LocalInvocationIndex==0u){hasColor=0u;repair=0u;}
+    barrier();
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size=imageSize(result);
+    bool valid=all(lessThan(p,size));
+    vec4 value=valid ? texelFetch(candidate,p,0) : vec4(0);
+    bool finiteRGB=!any(isnan(value.rgb)) && !any(isinf(value.rgb));
+    if(finiteRGB && any(greaterThan(value.rgb,vec3(0.00001))))atomicOr(hasColor,1u);
+    barrier();
+    if(valid && (!finiteRGB || hasColor==0u)){
+        vec4 original=textureLod(scene,(vec2(p)+0.5)/vec2(size),0);
+        if(!finiteRGB || any(greaterThan(original.rgb,vec3(0.001)))){
+            atomicOr(repair,1u);
+        }
+    }
+    barrier();
+    if(repair!=0u){
+        // Leave the prefilled scene intact for this tile.
+        if(gl_LocalInvocationIndex==0u)atomicAdd(diagnostics.repaired,1u);
+    }else if(valid) imageStore(result,p,vec4(value.rgb,1.0));
+}
