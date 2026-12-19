@@ -23,6 +23,21 @@ public sealed partial class NuclearDLSS
         p.quality.Value=Quality.DLAA;p.fsrQuality.Value=FsrPreset.Off;p.preferFsrScaling.Value=false;p.nativePanel.Value=true;p.forceSecondGen.Value=false;
         p.fg.Value=false;p.mfg.Value=false;p.dynamic.Value=false;p.multiplier.Value=3;p.fpsOverlay.Value=false;p.reflexBoost.Value=false;
         p.capToRefresh.Value=false;p.provider.Value="";
+        p.monitor.Value=ViewMode.Off;p.sharpen.Value=false;
+    }
+    void ApplyProfile(int choice) {
+        if(choice<1 || choice>3 || disabled || !HasDlssScaling)return;
+        preferFsrScaling.Value=false;
+        quality.Value=choice==1?Quality.DLAA:choice==2?Quality.Quality:Quality.Balanced;
+        forceSecondGen.Value=false;
+        nativePanel.Value=true;
+        sharpen.Value=false;
+        reflexBoost.Value=false;
+        fg.Value=max>=1;
+        dynamic.Value=false;
+        mfg.Value=choice==3 && max>1 && !usingFsr;
+        if(mfg.Value)multiplier.Value=Mathf.Min(4,max+1);
+        monitor.Value=ViewMode.Off;
     }
     static void AddGraphicsSettings(GraphicsMenu __instance,TMP_Dropdown ___aaDropdown,Toggle ___vsyncToggle) {
         if(!self || __instance.GetComponentInChildren<NativeGraphicsSettings>(true)) return;
@@ -45,7 +60,8 @@ public sealed partial class NuclearDLSS
 
     sealed class NativeGraphicsSettings : MonoBehaviour {
         NuclearDLSS mod;
-        TMP_Dropdown scaler,preset,model,factor,reflex,provider;
+        TMP_Dropdown scaler,preset,model,factor,reflex,provider,profile,debug;
+        Toggle sharpen;
         Toggle gen,multi,instruments,rates;
         Toggle refreshCap;
         TMP_Text refreshLabel;
@@ -97,11 +113,16 @@ public sealed partial class NuclearDLSS
             var left=PrepareColumn(transform.GetChild(0),"UPSCALING");
             var right=PrepareColumn(transform.GetChild(1),"FRAME GENERATION");
             srNote=Note(left);fgNote=Note(right);
+            profile=Dropdown(dropdown,left,"NVIDIA PRESETS",new[]{"Apply preset...","Maximum Fidelity","Balanced Fidelity","Maximum Performance"},i=>{
+                p.ApplyProfile(i);
+                profile.SetValueWithoutNotify(0);
+            });
             scaler=Dropdown(dropdown,left,"UPSCALER",new[]{"NVIDIA DLSS","AMD FSR 3.1"},i=>p.preferFsrScaling.Value=i==1);
             preset=Dropdown(dropdown,left,"SUPER RESOLUTION",new[]{"Off","DLAA (Native)","Quality","Balanced","Performance","Ultra Performance"},
                 p.SelectQuality);
             model=Dropdown(dropdown,left,"DLSS MODEL",new[]{"NVIDIA Recommended","DLSS 4.5 (M / L)"},i=>p.forceSecondGen.Value=i==1);
             instruments=Checkbox(checkbox,left,"Native Instruments",v=>p.nativePanel.Value=v);
+            sharpen=Checkbox(checkbox,left,"Subtle Sharpening",v=>p.sharpen.Value=v);
             reflex=Dropdown(dropdown,left,"NVIDIA REFLEX",new[]{"On","On + Boost"},i=>p.reflexBoost.Value=i==1);
             provider=Dropdown(dropdown,right,"FRAME GENERATION PROVIDER",providers,i=>p.provider.Value=providers[i]);
             gen=Checkbox(checkbox,right,"Frame Generation",v=>p.fg.Value=v);
@@ -117,6 +138,7 @@ public sealed partial class NuclearDLSS
             labelRect.anchorMax=new Vector2(1,labelRect.anchorMax.y);
             labelRect.offsetMax=new Vector2(-52,labelRect.offsetMax.y);
             rates=Checkbox(checkbox,right,"Show FPS While Flying",v=>p.fpsOverlay.Value=v);
+            debug=Dropdown(dropdown,right,"RENDER DIAGNOSTICS",new[]{"Off","Motion vectors","Depth","HUD-less scene (FG)","UI mask (DLSS FG)","Status only"},i=>p.monitor.Value=(ViewMode)i);
             mod=p;Refresh();
         }
         static void ShowNote(TMP_Text note,string message) {
@@ -126,13 +148,18 @@ public sealed partial class NuclearDLSS
         }
         void LateUpdate(){if(mod)Refresh();}
         void Refresh() {
-            bool ready=mod.state==1;
+            bool ready=mod.state==1 && !mod.disabled;
+            profile.interactable=ready && mod.HasDlssScaling && !mod.usingFsr;
+            debug.interactable=ready && !mod.vulkan;
+            debug.SetValueWithoutNotify((int)mod.monitor.Value);
+            sharpen.interactable=ready && !mod.vulkan && mod.ActiveQuality!=Quality.Off;
+            sharpen.SetIsOnWithoutNotify(mod.sharpen.Value);
             scaler.SetValueWithoutNotify(mod.FsrScaling?1:0);
             scaler.interactable=ready && mod.HasDlssScaling && mod.HasFsrScaling;
             string native=mod.FsrScaling?"Native AA":"DLAA (Native)";
             if(preset.options[1].text!=native){preset.options[1].text=native;preset.RefreshShownValue();}
-            ShowNote(srNote,ready?(mod.CanUpscale?null:"No compatible upscaler available"):mod.status);
-            ShowNote(fgNote,mod.ProviderNote);
+            ShowNote(srNote,ready?mod.dlssInstallNote??(mod.CanUpscale?SystemInfo.graphicsDeviceName:"No compatible upscaler available"):mod.status);
+            ShowNote(fgNote,ready?mod.ProviderNote:null);
             provider.SetValueWithoutNotify(mod.ProviderIndex(mod.provider.Value));
             provider.interactable=ready && mod.CanSelectDLSS;
             if(mod.max!=previousMax || mod.dyn!=previousDynamic) {

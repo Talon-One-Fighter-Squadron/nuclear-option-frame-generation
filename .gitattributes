@@ -1,4 +1,6 @@
 /src/** -text
+/Setup.cmd text eol=crlf
+/NVIDIA.sha256 text eol=lf
 /Build.ps1 -text
 /notices/*.txt -text
 /notices/*third-party.md -text

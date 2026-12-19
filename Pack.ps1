@@ -31,6 +31,7 @@ foreach ($relative in @(
 }
 $files["$plugin/README.md"] = Join-Path $PSScriptRoot 'README.md'
 $files["$plugin/LICENSE"] = Join-Path $PSScriptRoot 'LICENSE'
+$files["$plugin/NVIDIA.sha256"] = Join-Path $PSScriptRoot 'NVIDIA.sha256'
 foreach ($name in 'README.md','FidelityFX-third-party.md','Streamline-third-party.md','Streamline-headers.txt','Unity-Companion.txt','Vulkan-Headers.txt') {
     $files["$plugin/Notices/$name"] = Join-Path $PSScriptRoot "notices/$name"
 }
@@ -38,7 +39,15 @@ foreach ($path in $files.Values) {
     if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing release file: $path" }
 }
 
-$destination = Join-Path $PSScriptRoot 'NuclearOption-FrameGeneration-0.5.2-win-x64.zip'
+$manifest = Join-Path $package 'ModFiles.sha256'
+$entries = foreach ($file in $files.GetEnumerator()) {
+    (Get-FileHash -LiteralPath $file.Value -Algorithm SHA256).Hash + '  ' + $file.Key
+}
+if ($entries.Count -ne 23) { throw 'Check the installer file count.' }
+$entries | Set-Content -LiteralPath $manifest -Encoding ASCII
+$files['ModFiles.sha256'] = $manifest
+$files['Setup.cmd'] = Join-Path $PSScriptRoot 'Setup.cmd'
+$destination = Join-Path $PSScriptRoot 'NuclearOption-FrameGeneration-0.6.2-win-x64.zip'
 $temporary = Join-Path $PSScriptRoot ([Guid]::NewGuid().ToString('N') + '.tmp')
 try {
     $archive = [IO.Compression.ZipFile]::Open($temporary, [IO.Compression.ZipArchiveMode]::Create)

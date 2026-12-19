@@ -45,9 +45,11 @@ public sealed partial class NuclearDLSS
     }
     bool StartVulkan(){
         vulkan=true;usingFsr=true;
+        // A valid library can return a null callback until the next Vulkan
+        // launch. Never register an absent or unloadable library for startup.
+        callback=VulkanSetup(out first);
         vulkanStartupNote=ConfigureNextVulkanLaunch();
         if(vulkanStartupNote!=null)Logger.LogInfo(vulkanStartupNote);
-        callback=VulkanSetup(out first);
         if(callback!=IntPtr.Zero)return true;
         status=vulkanStartupNote??"The Unity Vulkan plug-in interface is unavailable.";Logger.LogWarning(status);return false;
     }

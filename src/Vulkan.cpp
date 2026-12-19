@@ -276,7 +276,12 @@ VkResult VKAPI_CALL createSwap(VkDevice d,const VkSwapchainCreateInfoKHR* info,c
     if(proxy){
         if(info->oldSwapchain!=proxy) return fallback();
         releaseEffect();
-        auto result=swapFns.pOutCreateSwapchainFFXAPI(d,info,alloc,out,proxy);
+        // FidelityFX 3.1.7 destroys the previous native chain before it
+        // recreates it in place. Unity's handle here is the FFX proxy.
+        // Pass that only as the FFX context, never as a Vulkan driver handle.
+        VkSwapchainCreateInfoKHR resize=*info;
+        resize.oldSwapchain=VK_NULL_HANDLE;
+        auto result=swapFns.pOutCreateSwapchainFFXAPI(d,&resize,alloc,out,proxy);
         if(result==VK_SUCCESS){extent=info->imageExtent;format=info->imageFormat;colorSpace=info->imageColorSpace;skipOldDestroy=true;lastCount=swapFns.pOutGetLastPresentCountFFXAPI(proxy);}
         return result;
     }

@@ -18,7 +18,7 @@ $vs=& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.
 if(!$vs){throw 'Install Visual Studio x64 C++ build tools'}
 $fxc=Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin/*/x64/fxc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
 if(!$fxc){throw 'Windows SDK shader compiler fxc.exe required'}
-foreach($shader in @(@('Temporal','TemporalInputs'),@('Hud','HudOpacity'),@('Cockpit','CompositeCockpit'))){
+foreach($shader in @(@('Temporal','TemporalInputs'),@('Hud','HudOpacity'),@('Sharpen','Sharpen'))){
     $name=$shader[0]
     & $fxc.FullName /nologo /T cs_5_0 /O3 /E $shader[1] /Fh "$scratch/${name}Bytecode.h" /Vn "${name}Bytecode" "$root/src/$name.hlsl"
     if($LASTEXITCODE){throw "Shader compilation failed for $name"}
@@ -35,8 +35,8 @@ cl /nologo /std:c++17 /EHsc /O2 /MT /LD /D_WINDOWS /I"$fsr" /I"$Sdk\include" /I"
 & $batch
 if($LASTEXITCODE){throw 'Native compilation failed'}
 $csc=(Get-ChildItem "$env:ProgramFiles/dotnet/sdk/*/Roslyn/bincore/csc.dll" | Sort-Object FullName -Descending | Select-Object -First 1).FullName
-$refs=@('mscorlib','System','System.Core','netstandard','UnityEngine','UnityEngine.CoreModule','UnityEngine.IMGUIModule','UnityEngine.InputLegacyModule','UnityEngine.ScreenCaptureModule','UnityEngine.UIModule','UnityEngine.UI','Unity.TextMeshPro','Assembly-CSharp','Unity.RenderPipelines.Universal.Runtime','Unity.RenderPipelines.Core.Runtime') | ForEach-Object {"/reference:$managed/$_.dll"}
-& dotnet $csc /nologo /nostdlib+ /target:library /optimize+ "/out:$bin/NuclearOptionDLSS.dll" @refs "/reference:$core/BepInEx.dll" "/reference:$core/0Harmony.dll" "$root/src/Plugin.cs" "$root/src/Vulkan.cs" "$root/src/GraphicsSettings.cs" "$root/src/FrameGenerationProvider.cs"
+$refs=@('mscorlib','System','System.Core','netstandard','UnityEngine','UnityEngine.CoreModule','UnityEngine.IMGUIModule','UnityEngine.InputLegacyModule','UnityEngine.ScreenCaptureModule','UnityEngine.UIModule','UnityEngine.UI','Unity.TextMeshPro','Assembly-CSharp','Mirage','Unity.RenderPipelines.Universal.Runtime','Unity.RenderPipelines.Core.Runtime') | ForEach-Object {"/reference:$managed/$_.dll"}
+& dotnet $csc /nologo /nostdlib+ /deterministic+ "/pathmap:$root=/_/NuclearOption" /target:library /optimize+ "/out:$bin/NuclearOptionDLSS.dll" @refs "/reference:$core/BepInEx.dll" "/reference:$core/0Harmony.dll" "$root/src/Plugin.cs" "$root/src/Vulkan.cs" "$root/src/GraphicsSettings.cs" "$root/src/FrameGenerationProvider.cs"
 if($LASTEXITCODE){throw 'Managed compilation failed'}
 $rt=Join-Path $bin 'Runtime'
 New-Item -ItemType Directory -Force $rt | Out-Null
@@ -53,5 +53,5 @@ Copy-Item "$fsr/docs/license.md" "$rt/FidelityFX-license.txt"
 
 $patchers=Join-Path $root 'Package/BepInEx/patchers/NuclearOptionDLSS'
 New-Item -ItemType Directory -Force $patchers | Out-Null
-& dotnet $csc /nologo /nostdlib+ /target:library /optimize+ "/out:$patchers/NuclearOptionDLSS.Preloader.dll" @refs "/reference:$core/BepInEx.dll" "/reference:$core/Mono.Cecil.dll" "$root/src/EarlyGraphics.cs" "$root/src/FrameGenerationProvider.cs"
+& dotnet $csc /nologo /nostdlib+ /deterministic+ "/pathmap:$root=/_/NuclearOption" /target:library /optimize+ "/out:$patchers/NuclearOptionDLSS.Preloader.dll" @refs "/reference:$core/BepInEx.dll" "/reference:$core/Mono.Cecil.dll" "$root/src/EarlyGraphics.cs" "$root/src/FrameGenerationProvider.cs"
 if($LASTEXITCODE){throw 'Early graphics plugin compilation failed'}

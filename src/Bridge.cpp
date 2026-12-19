@@ -38,7 +38,7 @@ int firstEvent;
 std::wstring libraryPath, logPath;
 bool started;
 std::atomic<int> ready{0}, maxGenerated{0}, dynamicMfg{0}, presented{0}, evaluations{0};
-std::atomic<uint64_t> runtimePresents{0};
+std::atomic<uint64_t> runtimePresents{0}, generatedPresents{0};
 std::mutex messageLock;
 std::string message="Waiting for Direct3D 12";
 void report(std::string s) { std::lock_guard<std::mutex> lock(messageLock); message=std::move(s); }
@@ -58,21 +58,21 @@ struct Frame {
     float matrices[4][16];
     float vectors[4][3];
     ID3D12Resource *color,*depth,*motion,*output,*hudless,*finalColor;
-    ID3D12Resource *previousColor,*beforeCockpit,*afterCockpit,*cockpitDepth,*cockpitMotion;
+    ID3D12Resource *diagnostic,*cockpitDepth,*cockpitMotion;
     ID3D12Resource *mergedDepth,*backwardMotion,*ui;
-    float cockpitNear,cockpitFar,deltaJitterX,deltaJitterY;
+    float cockpitNear,cockpitFar;
     int hasCockpit,flags;
-    ID3D12Resource *nativeCockpit,*detailed,*coverage,*worldInput,*worldMotion;
+    ID3D12Resource *detailed,*worldMotion;
     float frameTimeMs;
 };
-static_assert(sizeof(Frame)==544);
+static_assert(sizeof(Frame)==496);
 struct Packet {
     Frame f;
     std::vector<ComPtr<ID3D12Resource>> holds;
     explicit Packet(const Frame& in):f(in) {
-        holds.reserve(19);
-        for(auto* r:{f.color,f.depth,f.motion,f.output,f.hudless,f.finalColor,f.previousColor,
-            f.beforeCockpit,f.afterCockpit,f.cockpitDepth,f.cockpitMotion,f.mergedDepth,f.backwardMotion,f.ui,f.nativeCockpit,f.detailed,f.coverage,f.worldInput,f.worldMotion})
+        holds.reserve(20);
+        for(auto* r:{f.color,f.depth,f.motion,f.output,f.hudless,f.finalColor,f.diagnostic,
+            f.cockpitDepth,f.cockpitMotion,f.mergedDepth,f.backwardMotion,f.ui,f.detailed,f.worldMotion})
             if(r) holds.emplace_back(r);
     }
 };
@@ -151,6 +151,7 @@ std::atomic<int> adapterFeatures{0};
 #include "GamePresentation.h"
 constexpr int noMode = -2;
 int configured=noMode, taggedFrame=-1;
+int inputWidth=0,inputHeight=0,displayWidth=0,displayHeight=0;
 sl::FrameToken* sceneToken=nullptr;
 int lastEvaluation=-1;
 int srMode=0, srWidth=0, srHeight=0, srPreset=0;
@@ -195,12 +196,13 @@ void loadFeatures() {
     prefs.pathToLogsAndData=logPath.c_str();
     prefs.featuresToLoad=features; prefs.numFeaturesToLoad=4;
     prefs.flags=sl::PreferenceFlags::eUseManualHooking|sl::PreferenceFlags::eUseDXGIFactoryProxy|sl::PreferenceFlags::eUseFrameBasedResourceTagging|sl::PreferenceFlags::eDisableCLStateTracking;
-    prefs.engine=sl::EngineType::eUnity; prefs.engineVersion="2022.3.62f2";
+    prefs.engine=sl::EngineType::eUnity; prefs.engineVersion="6000.3.28f1";
     prefs.projectId="14405d55-adfc-48dc-a17c-14c2b755eb91";
     check(slInit(prefs),"Initialize");
     pluginsInitialized=true;
 }
 std::mutex registration;
+ComPtr<IDXGIAdapter3> memoryAdapter;
 void initializeRuntime(ID3D12Device* gameDevice) {
     std::lock_guard<std::mutex> lock(registration);
     if(runtimeInitialized) return;
@@ -211,6 +213,7 @@ void initializeRuntime(ID3D12Device* gameDevice) {
     check(createSystemFactory(IID_PPV_ARGS(&factory)),"Find DX12 factory");
     check(factory->EnumAdapterByLuid(luid,IID_PPV_ARGS(&gpu)),"Find active DX12 adapter");
     check(gpu->GetDesc1(&desc),"Read active DX12 adapter");
+    gpu.As(&memoryAdapter);
     int features=detected;
     if(desc.VendorId==0x1002) features|=radeon;
     if(desc.VendorId==0x10de) {
@@ -270,7 +273,10 @@ void checkGameChain() {
     if(primary && unity->GetSwapChain()==gameChain.load()) return;
     ComPtr<IDXGISwapChain> native;
     primary=slGetNativeInterface(unity->GetSwapChain(),reinterpret_cast<void**>(native.GetAddressOf()))==sl::Result::eOk;
-    if(!primary) {maxGenerated=0;return;}
+    if(!primary) {maxGenerated=0;reflexReady=false;return;}
+    DXGI_SWAP_CHAIN_DESC desc{};
+    if(SUCCEEDED(native->GetDesc(&desc)) && desc.OutputWindow)
+        gameWindow.store(desc.OutputWindow,std::memory_order_relaxed);
     trace("Validated Unity primary swap chain");
     auto luid=device->GetAdapterLuid(); sl::AdapterInfo a{};
     a.deviceLUID=reinterpret_cast<uint8_t*>(&luid); a.deviceLUIDSizeInBytes=sizeof(luid);
@@ -300,6 +306,7 @@ sl::FrameToken* configureDLSS(const Frame& f) {
     c.cameraNear=f.nearZ; c.cameraFar=f.farZ; c.cameraFOV=f.fov; c.cameraAspectRatio=f.aspect;
     c.jitterOffset={f.jitterX,f.jitterY}; c.mvecScale={1,1}; c.cameraPinholeOffset={0,0};
     c.depthInverted=sl::Boolean::eTrue; c.cameraMotionIncluded=sl::Boolean::eTrue;
+    c.motionVectorsJittered=sl::Boolean::eFalse; c.motionVectorsDilated=sl::Boolean::eFalse;
     c.motionVectors3D=sl::Boolean::eFalse; c.reset=f.reset?sl::Boolean::eTrue:sl::Boolean::eFalse;
     check(slSetConstants(c,*t,view),"Camera constants");
     sl::DLSSOptions options{};
@@ -307,6 +314,11 @@ sl::FrameToken* configureDLSS(const Frame& f) {
     // Unity supplies linear FP16, including when its display backbuffer uses SDR.
     options.colorBuffersHDR=sl::Boolean::eTrue;
     options.useAutoExposure=sl::Boolean::eTrue;
+    options.preExposure=1.0f;
+    // Match the verified SDK defaults, unless the user requests the M/L pair.
+    options.dlaaPreset=options.qualityPreset=options.balancedPreset=sl::DLSSPreset::ePresetK;
+    options.performancePreset=sl::DLSSPreset::ePresetM;
+    options.ultraPerformancePreset=sl::DLSSPreset::ePresetL;
     if(f.flags&1) {
         options.dlaaPreset=options.qualityPreset=options.balancedPreset=options.performancePreset=sl::DLSSPreset::ePresetM;
         options.ultraPerformancePreset=sl::DLSSPreset::ePresetL;
@@ -321,26 +333,25 @@ sl::FrameToken* configureDLSS(const Frame& f) {
 }
 void scene(Packet& packet) {
     if(manualFrame){afterPresent(0); manualFrame=false;}
-        bool fsrScaling=(packet.f.flags&16)!=0;
+    bool fsrScaling=(packet.f.flags&16)!=0;
     if(!(adapterFeatures.load()&(fsrScaling?fsrSR:dlssSR)))packet.f.mode=0;
     const auto& f=packet.f;
     if(!f.generated) suspendOutput();
-        Frame nvidia=f;
+    Frame nvidia=f;
     if(fsrScaling)nvidia.mode=0;
     auto* t=(adapterFeatures.load()&dlssSR)?configureDLSS(nvidia):nullptr;
     auto& s=begin();
     constexpr auto rgba=DXGI_FORMAT_R16G16B16A16_FLOAT, rg=DXGI_FORMAT_R16G16_FLOAT, r=DXGI_FORMAT_R32_FLOAT;
-    struct Parameters {float matrix[16]; int width,height,reset,cockpit; float planes[4],jitter[2];} params{};
+    struct Parameters {float matrix[16]; int width,height,reset,cockpit; float planes[4]; int diagnosticMode;} params{};
     memcpy(params.matrix,f.matrices[2],64); params.width=f.width;params.height=f.height;
-    bool split=f.hasCockpit && f.nativeCockpit && f.mode;
-    params.reset=f.reset;params.cockpit=split?((f.flags&2)?3:2):f.hasCockpit;
+    bool split=f.hasCockpit && (f.flags&8) && f.mode;
+    params.reset=f.reset;params.cockpit=split?2:f.hasCockpit;
     params.planes[0]=f.nearZ;params.planes[1]=f.farZ;params.planes[2]=f.cockpitNear;params.planes[3]=f.cockpitFar;
-    params.jitter[0]=f.deltaJitterX;params.jitter[1]=f.deltaJitterY;
-    kernels.dispatch(s,kernels.temporal.Get(),{{f.color,rgba},{f.depth,r},{f.motion,rg},{f.previousColor,rgba},
-        {f.beforeCockpit,rgba},{f.afterCockpit,rgba},{f.cockpitDepth,r},{f.cockpitMotion,rg},{f.coverage,DXGI_FORMAT_R8G8B8A8_UNORM}},
-        {{f.mergedDepth,r},{f.backwardMotion,rg},{f.worldInput,rgba},{f.worldMotion,rg}},&params,sizeof(params)/4,f.width,f.height);
-    for(auto* res:{f.mergedDepth,f.backwardMotion,f.worldInput,f.worldMotion}) if(res) transition(s.list.Get(),res,writeState,readState);
-    sl::Resource color(sl::ResourceType::eTex2d,split?f.worldInput:f.color,readState),depth(sl::ResourceType::eTex2d,split?f.depth:f.mergedDepth,readState),
+    params.diagnosticMode=f.diagnostic ? (f.flags>>8)&3 : 0;
+    kernels.dispatch(s,kernels.temporal.Get(),{{f.depth,r},{f.motion,rg},{f.cockpitDepth,r},{f.cockpitMotion,rg}},
+        {{f.mergedDepth,r},{f.backwardMotion,rg},{f.worldMotion,rg},{f.diagnostic,DXGI_FORMAT_R8G8B8A8_UNORM}},&params,sizeof(params)/4,f.width,f.height);
+    for(auto* res:{f.mergedDepth,f.backwardMotion,f.worldMotion,f.diagnostic}) if(res) transition(s.list.Get(),res,writeState,readState);
+    sl::Resource color(sl::ResourceType::eTex2d,f.color,readState),depth(sl::ResourceType::eTex2d,split?f.depth:f.mergedDepth,readState),
         motion(sl::ResourceType::eTex2d,split?f.worldMotion:f.backwardMotion,readState),out(sl::ResourceType::eTex2d,f.output,writeState);
     sl::ResourceTag tags[]={{&depth,sl::kBufferTypeDepth,sl::eValidUntilPresent},
         {&motion,sl::kBufferTypeMotionVectors,sl::eValidUntilPresent},
@@ -353,7 +364,7 @@ void scene(Packet& packet) {
             ffxDispatchDescUpscale frame{{FFX_API_DISPATCH_DESC_TYPE_UPSCALE}};
             frame.commandList=s.list.Get();frame.renderSize={UINT(f.width),UINT(f.height)};
             frame.upscaleSize={UINT(f.outWidth),UINT(f.outHeight)};
-            frame.color=ffxApiGetResourceDX12(split?f.worldInput:f.color);
+            frame.color=ffxApiGetResourceDX12(f.color);
             frame.depth=ffxApiGetResourceDX12(split?f.depth:f.mergedDepth);
             frame.motionVectors=ffxApiGetResourceDX12(split?f.worldMotion:f.backwardMotion);
             frame.output=ffxApiGetResourceDX12(f.output,FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -379,15 +390,14 @@ void scene(Packet& packet) {
         s.list->ResourceBarrier(1,&b); ++evaluations;lastEvaluation=f.index;
     }
     std::vector<UnityGraphicsD3D12ResourceState> states;
-    for(auto* res:{f.color,f.depth,f.motion,f.previousColor,f.beforeCockpit,f.afterCockpit,f.cockpitDepth,f.cockpitMotion,f.coverage})
+    for(auto* res:{f.color,f.depth,f.motion,f.cockpitDepth,f.cockpitMotion})
         if(res) states.push_back({res,readState,readState});
-    for(auto* res:{f.mergedDepth,f.backwardMotion,f.worldInput,f.worldMotion}) if(res) states.push_back({res,writeState,readState});
-    if(f.nativeCockpit && f.detailed && f.hasCockpit && f.mode) {
+    for(auto* res:{f.mergedDepth,f.backwardMotion,f.worldMotion,f.diagnostic}) if(res) states.push_back({res,writeState,readState});
+    if(f.detailed && f.mode && (f.flags&32)) {
         transition(s.list.Get(),f.output,writeState,readState);
-        kernels.dispatch(s,kernels.cockpit.Get(),{{f.output,rgba},{f.nativeCockpit,rgba},{f.afterCockpit,rgba},{f.color,rgba},{f.coverage,DXGI_FORMAT_R8G8B8A8_UNORM}},
-            {{f.detailed,rgba}},&f.flags,1,f.outWidth,f.outHeight);
+        kernels.dispatch(s,kernels.sharpen.Get(),{{f.output,rgba}},{{f.detailed,rgba}},nullptr,0,f.outWidth,f.outHeight);
         transition(s.list.Get(),f.detailed,writeState,readState);
-        states.push_back({f.nativeCockpit,readState,readState});states.push_back({f.detailed,writeState,readState});
+        states.push_back({f.detailed,writeState,readState});
         states.push_back({f.output,writeState,readState});
     } else states.push_back({f.output,writeState,writeState});
     submit(s,std::move(states),packet);
@@ -424,13 +434,21 @@ void copyFinal(Packet& packet) {
         if(commonPresent) {bool skip=false;commonPresent(current,0,0,skip);manualFrame=true;}
         return;
     }
-    if(configured!=f.generated) {
+    if(configured!=f.generated || inputWidth!=f.width || inputHeight!=f.height ||
+       displayWidth!=f.outWidth || displayHeight!=f.outHeight) {
         sl::DLSSGOptions opt{};
         opt.mode=f.generated<0 && dynamicMfg?sl::DLSSGMode::eDynamic:sl::DLSSGMode::eOn;
         opt.numFramesToGenerate=std::clamp(f.generated,1,maxGenerated.load());
         opt.flags=sl::DLSSGFlags::eEnableFullscreenMenuDetection;
         opt.enableUserInterfaceRecomposition=sl::Boolean::eTrue;
+        opt.mvecDepthWidth=f.width;opt.mvecDepthHeight=f.height;
+        opt.colorWidth=f.outWidth;opt.colorHeight=f.outHeight;
+        opt.colorBufferFormat=bufferDesc.Format;
+        opt.depthBufferFormat=DXGI_FORMAT_R32_FLOAT;
+        opt.mvecBufferFormat=DXGI_FORMAT_R16G16_FLOAT;
+        opt.uiBufferFormat=DXGI_FORMAT_R8G8B8A8_UNORM;
         check(slDLSSGSetOptions(view,opt),"Frame generation options"); configured=f.generated;
+        inputWidth=f.width;inputHeight=f.height;displayWidth=f.outWidth;displayHeight=f.outHeight;
     }
     auto& s=begin();
     constexpr auto display=DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -445,7 +463,7 @@ void copyFinal(Packet& packet) {
         {&opacity,sl::kBufferTypeUIColorAndAlpha,sl::eValidUntilPresent,&area},
         {&depth,sl::kBufferTypeDepth,sl::eValidUntilPresent,&renderArea},
         {&motion,sl::kBufferTypeMotionVectors,sl::eValidUntilPresent,&renderArea},
-        {nullptr,sl::kBufferTypeBackbuffer,sl::eValidUntilPresent,&area}};
+        {nullptr,sl::kBufferTypeBackbuffer,sl::ResourceLifecycle{},&area}};
     check(slSetTagForFrame(*sceneToken,view,tags,5,s.list.Get()),"HUD recomposition inputs");
     submit(s,{{f.finalColor,readState,readState},{f.hudless,readState,readState},{f.ui,writeState,readState},
         {f.mergedDepth,readState,readState},{f.backwardMotion,readState,readState}},packet);
@@ -463,6 +481,8 @@ void afterGamePresent(sl::FrameToken* t,HRESULT result) {
     if(slDLSSGGetState(view,state,nullptr)==sl::Result::eOk) {
         presented=state.numFramesActuallyPresented;
         runtimePresents.fetch_add(state.numFramesActuallyPresented,std::memory_order_relaxed);
+        if(state.numFramesActuallyPresented>1)
+            generatedPresents.fetch_add(state.numFramesActuallyPresented-1,std::memory_order_relaxed);
         if(state.status!=sl::DLSSGStatus::eOk) report("FG status "+std::to_string(unsigned(state.status)));
     }
 }
@@ -497,7 +517,7 @@ void UNITY_INTERFACE_API event(int id,void* data) {
         }
     } catch(const std::exception& e) {
         if(id==firstEvent+2 || id==firstEvent+3 || id==firstEvent+6) { maxGenerated=0; try{suspendOutput();}catch(...){} }
-        else { ready=-1; }
+        else { try{suspendOutput();}catch(...){} ready=-1; }
         trace(e.what());report(e.what());
     }
 }
@@ -538,7 +558,16 @@ API void* Setup(const wchar_t* lib,const wchar_t* logs,int* base) {
     *base=firstEvent;
     return unity && graphics?reinterpret_cast<void*>(&event):nullptr;
 }
-API void* Pack(const Frame* f) { try{return new Packet(*f);} catch(...){return nullptr;} }
+API int FrameSizeV3() { return sizeof(Frame); }
+API uint64_t LocalMemoryUsage() {
+    if(ready!=1)return 0;
+    std::lock_guard<std::mutex> lock(registration);
+    DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+    return memoryAdapter && SUCCEEDED(memoryAdapter->QueryVideoMemoryInfo(0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&info))?
+        info.CurrentUsage:0;
+}
+API uint64_t TotalGenerated() {return generatedPresents.load(std::memory_order_relaxed);}
+API void* PackV3(const Frame* f) { try{return new Packet(*f);} catch(...){return nullptr;} }
 API void Status(int* state,int* max,int* dyn,int* frames,int* sr,char* info,int length) {
     *state=ready; *max=maxGenerated; *dyn=dynamicMfg; *frames=presented; *sr=evaluations;
     std::lock_guard<std::mutex> lock(messageLock); strncpy_s(info,length,message.c_str(),_TRUNCATE);

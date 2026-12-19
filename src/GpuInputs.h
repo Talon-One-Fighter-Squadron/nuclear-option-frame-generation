@@ -1,11 +1,11 @@
 #pragma once
 #include "TemporalBytecode.h"
 #include "HudBytecode.h"
-#include "CockpitBytecode.h"
+#include "SharpenBytecode.h"
 
 struct InputKernels {
     ComPtr<ID3D12RootSignature> root;
-    ComPtr<ID3D12PipelineState> temporal,hud,cockpit;
+    ComPtr<ID3D12PipelineState> temporal,hud,sharpen;
     void initialize(ID3D12Device* dev) {
         D3D12_DESCRIPTOR_RANGE ranges[]={
             {D3D12_DESCRIPTOR_RANGE_TYPE_SRV,9,0,0,0},
@@ -28,13 +28,13 @@ struct InputKernels {
         check(dev->CreateComputePipelineState(&pipeline,IID_PPV_ARGS(&temporal)),"Create motion/depth pipeline");
         pipeline.CS={HudBytecode,sizeof(HudBytecode)};
         check(dev->CreateComputePipelineState(&pipeline,IID_PPV_ARGS(&hud)),"Create HUD pipeline");
-        pipeline.CS={CockpitBytecode,sizeof(CockpitBytecode)};
-        check(dev->CreateComputePipelineState(&pipeline,IID_PPV_ARGS(&cockpit)),"Create cockpit composite pipeline");
+        pipeline.CS={SharpenBytecode,sizeof(SharpenBytecode)};
+        check(dev->CreateComputePipelineState(&pipeline,IID_PPV_ARGS(&sharpen)),"Create detail recovery pipeline");
     }
     struct Binding {ID3D12Resource* texture; DXGI_FORMAT format;};
     void dispatch(Slot& slot,ID3D12PipelineState* pipeline,std::initializer_list<Binding> inputs,
         std::initializer_list<Binding> outputs, const void* constants,int words,int width,int height) {
-        auto& views=pipeline==cockpit.Get()?slot.cockpitViews:slot.views;
+        auto& views=pipeline==sharpen.Get()?slot.cockpitViews:slot.views;
         if(!views) {
             D3D12_DESCRIPTOR_HEAP_DESC desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,13,D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,0};
             check(device->CreateDescriptorHeap(&desc,IID_PPV_ARGS(&views)),"Create input views");
