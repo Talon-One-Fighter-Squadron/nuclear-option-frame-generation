@@ -15,7 +15,7 @@ using UnityEngine.Rendering.RenderGraphModule;
 using UnityEngine.LowLevel;
 using UnityEngine.Experimental.Rendering;
 
-[BepInPlugin("local.nuclearoption.dlss","Nuclear Option DLSS","0.6.3")]
+[BepInPlugin("local.nuclearoption.dlss","Nuclear Option DLSS","0.6.4")]
 [BepInProcess("NuclearOption.exe")]
 [DefaultExecutionOrder(-31000)]
 public sealed partial class NuclearDLSS : BaseUnityPlugin
@@ -257,9 +257,13 @@ public sealed partial class NuclearDLSS : BaseUnityPlugin
         patches.Patch(target,HM(pre),HM(post),null,HM(cleanup),null);
     }
     static HarmonyMethod HM(string n) {return n==null?null:new HarmonyMethod(typeof(NuclearDLSS),n);}
+    // A scaled stack can change or discard its color attachment between cameras
+    // on either API. Keep the existing native-resolution DX12 path.
+    bool ProtectStack => vulkan || (ActiveQuality!=Quality.Off &&
+        (optimalW<displayW || optimalH<displayH));
     static bool TargetCamera(Camera camera) {
         if(!Scene(camera))return false;
-        if(!self.vulkan || camera==self.gameplayCamera)return true;
+        if(camera==self.gameplayCamera || !self.ProtectStack)return true;
         // A later reflection, map or preview camera must not reuse the gameplay resolve.
         var main=self.gameplayCamera;
         return main && main.TryGetComponent<UniversalAdditionalCameraData>(out var data) &&
@@ -397,7 +401,7 @@ public sealed partial class NuclearDLSS : BaseUnityPlugin
                 data.stage=stage;
                 data.camera=camera;
                 data.color=src;
-                bool restoreWorld=p.vulkan && stage==Stage.BeforeCockpit &&
+                bool restoreWorld=stage==Stage.BeforeCockpit && p.ProtectStack &&
                     !p.NativePanelEnabled && p.ActiveQuality!=Quality.Off;
                 builder.UseTexture(src,restoreWorld?AccessFlags.ReadWrite:AccessFlags.Read);
                 if(vectors) {
@@ -424,11 +428,11 @@ public sealed partial class NuclearDLSS : BaseUnityPlugin
             int frame=Time.frameCount;
             if(data.stage==Stage.World) {
                 p.baseFrame=frame;
-                if(p.vulkan){
+                if(p.ProtectStack){
                     p.cockpitStart=p.cockpitFrame=p.nativeFrame=p.worldColorFrame=p.hudCaptureFrame=-1;
-                    // A Vulkan overlay may start with a different or discarded color attachment.
-                    // Save the live base camera color while its graph still owns it.
-                    if(p.ActiveQuality!=Quality.Off){
+                    // Capture before handing off to the overlay. A standalone
+                    // camera goes straight to Scale, which reads its live color.
+                    if(p.ActiveQuality!=Quality.Off && !camera.resolveFinalTarget){
                         cmd.Blit(src.nameID,p.color,FlipY,TopLeft);
                         p.worldColorFrame=frame;
                     }
@@ -442,9 +446,9 @@ public sealed partial class NuclearDLSS : BaseUnityPlugin
             } else if(data.stage==Stage.BeforeCockpit) {
                 // Without a native redraw, URP's scaled cockpit attachment must
                 // start with the base scene before the glass and instruments blend.
-                if(p.vulkan && !p.NativePanelEnabled && p.worldColorFrame==frame)
+                if(p.ProtectStack && !p.NativePanelEnabled && p.worldColorFrame==frame)
                     cmd.Blit(p.color,src.nameID,FlipY,TopLeft);
-                if(!p.vulkan && p.NativePanelEnabled && p.ActiveQuality!=Quality.Off)cmd.Blit(src.nameID,p.color,FlipY,TopLeft);
+                if(!p.ProtectStack && p.NativePanelEnabled && p.ActiveQuality!=Quality.Off)cmd.Blit(src.nameID,p.color,FlipY,TopLeft);
                 p.cockpitStart=frame;
             } else if(data.stage==Stage.AfterCockpit && p.cockpitStart==frame) {
                 cmd.Blit((RenderTargetIdentifier)data.depth,p.cockpitDepth,FlipY,TopLeft);
@@ -454,13 +458,12 @@ public sealed partial class NuclearDLSS : BaseUnityPlugin
                 p.cockpitFrame=frame;
             } else if(data.stage==Stage.Scale) {
                 if(!p.disabled && p.nativeFrame==frame && p.resolved==frame)cmd.Blit(p.nativeDraw,p.urpOutput);
-                else if(p.vulkan && (p.disabled || p.baseFrame!=frame || p.resolved==frame || src==null || !src.rt)){
+                else if(p.disabled || p.baseFrame!=frame || p.resolved==frame || src==null || !src.rt){
                     // Stage.Scale has already redirected URP. Never leave that destination unwritten.
                     cmd.Blit((RenderTargetIdentifier)data.color,p.urpOutput);
                     p.needsReset=true;
                 }
-                else if(!p.disabled && p.baseFrame==frame)BuildScene(cmd,src,true);
-                else cmd.Blit(src.nameID,p.urpOutput);
+                else BuildScene(cmd,src,true);
             } else if(data.stage==Stage.Display && !p.disabled && p.baseFrame==frame) {
                 if(p.ActiveQuality==Quality.Off) BuildScene(cmd,src,false);
                 else if(p.resolved==frame && p.frame.generated!=0) {
@@ -500,13 +503,13 @@ public sealed partial class NuclearDLSS : BaseUnityPlugin
             var p=self;
             if(p.disabled || p.cockpitFrame!=Time.frameCount || !p.nativeDraw || p.baseFrame!=Time.frameCount)return;
             var cmd=CommandBufferHelpers.GetNativeCommandBuffer(context.cmd);
-            if(p.vulkan && (p.worldColorFrame!=Time.frameCount || p.resolved==Time.frameCount))return;
+            if(p.resolved==Time.frameCount || (p.ProtectStack && p.worldColorFrame!=Time.frameCount))return;
             p.nativeFrame=Time.frameCount;
             BuildScene(cmd,null,true);
             // The world is now reconstructed. Let the original opaque, glass
             // and instrument shaders blend over it in the same linear space.
             cmd.Blit(p.Sharpening?p.detailed:p.output,p.nativeDraw,FlipY,TopLeft);
-            if(p.vulkan)cmd.SetRenderTarget(p.nativeDraw,RenderBufferLoadAction.Load,RenderBufferStoreAction.Store);
+            if(p.ProtectStack)cmd.SetRenderTarget(p.nativeDraw,RenderBufferLoadAction.Load,RenderBufferStoreAction.Store);
             else cmd.SetRenderTarget(p.nativeDraw);
             cmd.SetViewport(new Rect(0,0,p.output.width,p.output.height));
             cmd.SetGlobalVector(scaled,ScreenParams(p.output.width,p.output.height));

@@ -47,7 +47,7 @@ if ($entries.Count -ne 23) { throw 'Check the installer file count.' }
 $entries | Set-Content -LiteralPath $manifest -Encoding ASCII
 $files['ModFiles.sha256'] = $manifest
 $files['Setup.cmd'] = Join-Path $PSScriptRoot 'Setup.cmd'
-$destination = Join-Path $PSScriptRoot 'NuclearOption-FrameGeneration-0.6.3-win-x64.zip'
+$destination = Join-Path $PSScriptRoot 'NuclearOption-FrameGeneration-0.6.4-win-x64.zip'
 $temporary = Join-Path $PSScriptRoot ([Guid]::NewGuid().ToString('N') + '.tmp')
 try {
     $archive = [IO.Compression.ZipFile]::Open($temporary, [IO.Compression.ZipArchiveMode]::Create)
